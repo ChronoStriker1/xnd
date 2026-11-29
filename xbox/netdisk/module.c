@@ -1,0 +1,983 @@
+// NIC register sequences are adapted from nxdk nvnetdrv. SPDX-FileCopyrightText: 2022 Stefan Schmidt, 2022 Ryan Wendland. SPDX-License-Identifier: MIT
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <xboxkrnl/xboxkrnl.h>
+
+#include "netdisk.h"
+
+#define NIC_BASE 0xFEF00000u
+#define REG(offset) (*(volatile uint32_t *)(NIC_BASE + (offset)))
+
+enum {
+    NvRegIrqStatus = 0x000,
+    NvRegIrqMask = 0x004,
+    NvRegPollingControl = 0x008,
+    NvRegDuplexMode = 0x080,
+    NvRegTransmitterControl = 0x084,
+    NvRegTransmitterStatus = 0x088,
+    NvRegPacketFilterFlags = 0x08c,
+    NvRegOffloadConfig = 0x090,
+    NvRegReceiverControl = 0x094,
+    NvRegReceiverStatus = 0x098,
+    NvRegSlotTime = 0x09c,
+    NvRegTxDeferral = 0x0a0,
+    NvRegRxDeferral = 0x0a4,
+    NvRegMacAddrA = 0x0a8,
+    NvRegMacAddrB = 0x0ac,
+    NvRegMulticastAddrA = 0x0b0,
+    NvRegMulticastAddrB = 0x0b4,
+    NvRegMulticastMaskA = 0x0b8,
+    NvRegMulticastMaskB = 0x0bc,
+    NvRegTxRingPhysAddr = 0x100,
+    NvRegRxRingPhysAddr = 0x104,
+    NvRegRingSizes = 0x108,
+    NvRegTransmitPoll = 0x10c,
+    NvRegLinkSpeed = 0x110,
+    NvRegTxWatermark = 0x13c,
+    NvRegUnknownSetupReg7 = 0x140,
+    NvRegTxRxControl = 0x144,
+    NvRegMIIStatus = 0x180,
+    NvRegMIIMask = 0x184,
+    NvRegAdapterControl = 0x188,
+    NvRegMIISpeed = 0x18c,
+    NvRegWakeUpFlags = 0x200,
+};
+
+#define NVREG_TXRXCTL_KICK 0x0001
+#define NVREG_TXRXCTL_GET 0x0002
+#define NVREG_TXRXCTL_DISABLE 0x0004
+#define NVREG_TXRXCTL_IDLE 0x0008
+#define NVREG_TXRXCTL_RESET 0x0010
+#define NVREG_XMITCTL_START 0x01
+#define NVREG_XMITSTAT_BUSY 0x01
+#define NVREG_RCVCTL_START 0x01
+#define NVREG_RCVSTAT_BUSY 0x01
+#define NVREG_LINKSPEED_FORCE 0x10000
+#define NVREG_LINKSPEED_10MBPS 1000
+#define NVREG_LINKSPEED_100MBPS 100
+#define NVREG_DUPLEX_MODE_HDFLAG 0x00000002
+#define NVREG_DUPLEX_MODE_FORCEH 0x003B0F3E
+#define NVREG_DUPLEX_MODE_FDMASK 0xFFFFFFFD
+#define NVREG_PFF_ALWAYS_MYADDR 0x7F0020
+#define NVREG_OFFLOAD_NORMAL 0x5EE
+#define NVREG_MCASTMASKA_NONE 0xffffffff
+#define NVREG_MCASTMASKB_NONE 0xffff
+#define NVREG_SLOTTIME_10_100_FULL 0x00007f00
+#define NVREG_TX_DEFERRAL_RGMII_10_100 0x16070F
+#define NVREG_RX_DEFERRAL_DEFAULT 0x16
+#define NVREG_UNKSETUP7_VAL1 0x300010
+#define NVREG_ADAPTCTL_PHYVALID 0x40000
+#define NVREG_ADAPTCTL_RUNNING 0x100000
+#define NVREG_ADAPTCTL_PHYSHIFT 24
+#define NVREG_MIISPEED_BIT8 (1 << 8)
+#define NVREG_MIIDELAY 5
+
+#define NV_TX_LASTPACKET (1 << 0)
+#define NV_TX_VALID (1 << 15)
+#define NV_RX_DESCRIPTORVALID (1 << 0)
+#define NV_RX_SUBTRACT1 (1 << 2)
+#define NV_RX_ERROR_MASK 0x1F80
+#define NV_RX_AVAIL (1 << 15)
+
+#define RX_COUNT 64
+#define TX_COUNT 4
+#define BUF_LEN 2048
+
+typedef struct __attribute__((packed)) {
+    uint32_t paddr;
+    uint16_t length;
+    uint16_t flags;
+} descriptor_t;
+
+typedef struct {
+    UCHAR MajorFunction;
+    UCHAR MinorFunction;
+    UCHAR Flags;
+    UCHAR Control;
+    union {
+        struct {
+            ULONG Length;
+            ULONG BufferOffset;
+            ULONG ByteOffsetLow;
+            ULONG ByteOffsetHigh;
+        } Read;
+        struct {
+            ULONG Length;
+            ULONG FileInformationClass;
+        } QueryFile;
+        struct {
+            ULONG OutputBufferLength;
+            PVOID InputBuffer;
+            ULONG InputBufferLength;
+            ULONG IoControlCode;
+        } DeviceIoControl;
+    } Parameters;
+    PDEVICE_OBJECT DeviceObject;
+    PFILE_OBJECT FileObject;
+    PVOID CompletionRoutine;
+    PVOID Context;
+} stack_location_t;
+_Static_assert(__builtin_offsetof(stack_location_t, DeviceObject) == 20, "IO_STACK_LOCATION layout");
+
+#define MJ_CREATE 0x00
+#define MJ_CLOSE 0x01
+#define MJ_READ 0x02
+#define MJ_QUERY_INFORMATION 0x04
+#define MJ_DEVICE_CONTROL 0x0a
+#define MJ_CLEANUP 0x0d
+#define IRP_FLAG_SCATTER_GATHER 0x400
+#define STACK_FLAG_FROM_CACHE 0x80
+#define FILE_NETWORK_OPEN_INFORMATION_CLASS 34
+#define FILE_STANDARD_INFORMATION_CLASS 5
+#define FILE_POSITION_INFORMATION_CLASS 14
+#define DEVICE_TYPE_NETDISK 0x22
+#define DEVICE_FLAG_DIRECT_IO 0x04
+#define DEVICE_FLAG_INITIALIZING 0x10
+#define ND_STATUS_INFO_LENGTH_MISMATCH ((NTSTATUS)0xC0000004)
+#define ND_STATUS_DEVICE_NOT_CONNECTED ((NTSTATUS)0xC000009D)
+#define ND_STATUS_IO_TIMEOUT ((NTSTATUS)0xC00000B5)
+#define ND_STATUS_INVALID_DEVICE_STATE ((NTSTATUS)0xC0000184)
+#define ND_STATUS_IO_DEVICE_ERROR ((NTSTATUS)0xC0000185)
+#define ND_STATUS_INVALID_USER_BUFFER ((NTSTATUS)0xC00000E8)
+
+void *memcpy(void *dst, const void *src, size_t n)
+{
+    uint8_t *d = dst;
+    const uint8_t *s = src;
+    while (n--) {
+        *d++ = *s++;
+    }
+    return dst;
+}
+
+void *memset(void *dst, int value, size_t n)
+{
+    uint8_t *d = dst;
+    while (n--) {
+        *d++ = (uint8_t)value;
+    }
+    return dst;
+}
+
+static int32_t nd_install(void);
+static int32_t nd_uninstall(void);
+void netdisk_boot_stub(void);
+static int32_t nd_read(uint64_t offset, void *buffer, uint32_t length);
+
+__declspec(dllexport) netdisk_t netdisk = {
+    .magic = NETDISK_MAGIC,
+    .abi = NETDISK_ABI,
+    .client_port = 37101,
+    .server_port = 37100,
+    .timeout_ms = 30000,
+    .install = nd_install,
+    .boot_stub = netdisk_boot_stub,
+    .read = nd_read,
+    .uninstall = nd_uninstall,
+};
+
+static descriptor_t g_rx_ring[RX_COUNT] __attribute__((aligned(16)));
+static descriptor_t g_tx_ring[TX_COUNT] __attribute__((aligned(16)));
+static uint8_t g_rx_buffers[RX_COUNT][BUF_LEN] __attribute__((aligned(4096)));
+static uint8_t g_tx_buffers[TX_COUNT][BUF_LEN] __attribute__((aligned(4096)));
+static uint32_t g_rx_head;
+static uint32_t g_tx_next;
+static uint32_t g_request_id;
+static bool g_server_mac_known;
+static KEVENT g_lock;
+static PDEVICE_OBJECT g_device;
+__asm__(".globl _netdisk_boot_stub\n"
+        "_netdisk_boot_stub:\n"
+        "    pushal\n"
+        "    pushfl\n"
+        "    cld\n"
+        "    call _netdisk_boot\n"
+        "    popfl\n"
+        "    popal\n"
+        "    jmp *(_netdisk + 16)\n");
+
+static NTSTATUS NTAPI nd_dispatch_success(PDEVICE_OBJECT device, PIRP irp);
+static NTSTATUS NTAPI nd_dispatch_create(PDEVICE_OBJECT device, PIRP irp);
+static NTSTATUS NTAPI nd_dispatch_read(PDEVICE_OBJECT device, PIRP irp);
+static NTSTATUS NTAPI nd_dispatch_query(PDEVICE_OBJECT device, PIRP irp);
+static NTSTATUS NTAPI nd_dispatch_invalid(PDEVICE_OBJECT device, PIRP irp);
+
+static DRIVER_OBJECT g_driver = {
+    .MajorFunction = {
+        [0 ... IRP_MJ_MAXIMUM_FUNCTION] = nd_dispatch_invalid,
+        [MJ_CREATE] = nd_dispatch_create,
+        [MJ_CLOSE] = nd_dispatch_success,
+        [MJ_CLEANUP] = nd_dispatch_success,
+        [MJ_READ] = nd_dispatch_read,
+        [MJ_QUERY_INFORMATION] = nd_dispatch_query,
+    },
+};
+
+static bool g_tracing;
+static uint32_t g_debug_budget;
+static void send_log(const char *text, uint32_t value);
+
+static void trace(const char *text, uint32_t value)
+{
+    if (netdisk.log) {
+        netdisk.log(text, value);
+    }
+    if (!g_tracing) {
+        g_tracing = true;
+        send_log(text, value);
+        g_tracing = false;
+    }
+}
+
+static inline uint16_t be16(uint16_t v)
+{
+    return (uint16_t)(v << 8 | v >> 8);
+}
+
+static inline uint32_t get_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static inline void put_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+static bool mac_equal(const uint8_t *a, const uint8_t *b)
+{
+    for (int i = 0; i < 6; i++) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static ULONGLONG g_clock_last;
+static ULONG g_clock_ms;
+static ULONG g_clock_remainder;
+
+static ULONG now_ms(void)
+{
+    ULONGLONG counter = KeQueryPerformanceCounter();
+    ULONG elapsed = (ULONG)((counter - g_clock_last) >> 10);
+    g_clock_last = counter;
+    g_clock_remainder += elapsed;
+    g_clock_ms += g_clock_remainder / 716;
+    g_clock_remainder %= 716;
+    return g_clock_ms;
+}
+
+static void stall_us(ULONG us)
+{
+    KeStallExecutionProcessor(us);
+}
+
+static void nic_stop(void)
+{
+    REG(NvRegReceiverControl) &= ~NVREG_RCVCTL_START;
+    REG(NvRegTransmitterControl) &= ~NVREG_XMITCTL_START;
+    for (int i = 0; i < 50000; i++) {
+        if (!((REG(NvRegReceiverStatus) & NVREG_RCVSTAT_BUSY) || (REG(NvRegTransmitterStatus) & NVREG_XMITSTAT_BUSY))) {
+            break;
+        }
+        stall_us(10);
+    }
+    REG(NvRegTxRxControl) = NVREG_TXRXCTL_DISABLE;
+    for (int i = 0; i < 10000; i++) {
+        if (REG(NvRegTxRxControl) & NVREG_TXRXCTL_IDLE) {
+            break;
+        }
+        stall_us(50);
+    }
+    REG(NvRegTxRxControl) = 0;
+}
+
+static bool nic_is_ours(void)
+{
+    return REG(NvRegRxRingPhysAddr) == MmGetPhysicalAddress(g_rx_ring) &&
+           REG(NvRegTxRingPhysAddr) == MmGetPhysicalAddress(g_tx_ring) &&
+           (REG(NvRegReceiverControl) & NVREG_RCVCTL_START) && REG(NvRegIrqMask) == 0;
+}
+
+static void rx_give(uint32_t index)
+{
+    g_rx_ring[index].paddr = MmGetPhysicalAddress(g_rx_buffers[index]);
+    g_rx_ring[index].length = BUF_LEN;
+    g_rx_ring[index].flags = NV_RX_AVAIL;
+}
+
+static bool nic_init(void)
+{
+    REG(NvRegIrqMask) = 0;
+    REG(NvRegMIIMask) = 0;
+    REG(NvRegIrqStatus) = REG(NvRegIrqStatus);
+    REG(NvRegMIIStatus) = REG(NvRegMIIStatus);
+    trace("nic: irq masked, tick", KeTickCount);
+    ULONG type;
+    if (!NT_SUCCESS(ExQueryNonVolatileSetting(XC_FACTORY_ETHERNET_ADDR, &type, netdisk.client_mac, 6, NULL))) {
+        return false;
+    }
+    trace("nic: mac read, stopping", REG(NvRegTxRxControl));
+    nic_stop();
+    trace("nic: stopped", REG(NvRegTxRxControl));
+    REG(NvRegTxRxControl) = NVREG_TXRXCTL_RESET;
+    stall_us(10);
+    REG(NvRegTxRxControl) = 0;
+    stall_us(10);
+    REG(NvRegMIIMask) = 0;
+    REG(NvRegIrqMask) = 0;
+    REG(NvRegWakeUpFlags) = 0;
+    REG(NvRegPollingControl) = 0;
+    REG(NvRegTxRingPhysAddr) = 0;
+    REG(NvRegRxRingPhysAddr) = 0;
+    REG(NvRegTransmitPoll) = 0;
+    REG(NvRegLinkSpeed) = 0;
+    REG(NvRegTransmitterStatus) = REG(NvRegTransmitterStatus);
+    REG(NvRegReceiverStatus) = REG(NvRegReceiverStatus);
+    REG(NvRegIrqStatus) = REG(NvRegIrqStatus);
+    REG(NvRegMIIStatus) = REG(NvRegMIIStatus);
+
+    memset(g_tx_ring, 0, sizeof g_tx_ring);
+    for (uint32_t i = 0; i < RX_COUNT; i++) {
+        rx_give(i);
+    }
+    g_rx_head = 0;
+    g_tx_next = 0;
+
+    const uint8_t *mac = netdisk.client_mac;
+    REG(NvRegMacAddrA) = mac[0] | mac[1] << 8 | mac[2] << 16 | (uint32_t)mac[3] << 24;
+    REG(NvRegMacAddrB) = mac[4] | mac[5] << 8;
+    REG(NvRegMulticastAddrA) = NVREG_MCASTMASKA_NONE;
+    REG(NvRegMulticastAddrB) = NVREG_MCASTMASKB_NONE;
+    REG(NvRegMulticastMaskA) = NVREG_MCASTMASKA_NONE;
+    REG(NvRegMulticastMaskB) = NVREG_MCASTMASKB_NONE;
+    REG(NvRegOffloadConfig) = NVREG_OFFLOAD_NORMAL;
+    REG(NvRegPacketFilterFlags) = NVREG_PFF_ALWAYS_MYADDR;
+    REG(NvRegDuplexMode) = NVREG_DUPLEX_MODE_FORCEH;
+    REG(NvRegSlotTime) = (mac[5] & 0xff) | NVREG_SLOTTIME_10_100_FULL;
+    REG(NvRegTxDeferral) = NVREG_TX_DEFERRAL_RGMII_10_100;
+    REG(NvRegRxDeferral) = NVREG_RX_DEFERRAL_DEFAULT;
+    REG(NvRegUnknownSetupReg7) = NVREG_UNKSETUP7_VAL1;
+    REG(NvRegTxWatermark) = NVREG_UNKSETUP7_VAL1;
+    REG(NvRegTxRingPhysAddr) = MmGetPhysicalAddress(g_tx_ring);
+    REG(NvRegRxRingPhysAddr) = MmGetPhysicalAddress(g_rx_ring);
+    REG(NvRegRingSizes) = (RX_COUNT - 1) << 16 | (TX_COUNT - 1);
+    REG(NvRegAdapterControl) = (1 << NVREG_ADAPTCTL_PHYSHIFT) | NVREG_ADAPTCTL_PHYVALID;
+    REG(NvRegMIISpeed) = NVREG_MIISPEED_BIT8 | NVREG_MIIDELAY;
+    REG(NvRegMIIMask) = 0;
+    stall_us(50);
+    trace("nic: phy init", 0);
+    NTSTATUS phy = PhyInitialize(FALSE, NULL);
+    trace("nic: phy status", (uint32_t)phy);
+    if (phy != STATUS_SUCCESS) {
+        return false;
+    }
+    REG(NvRegAdapterControl) |= NVREG_ADAPTCTL_RUNNING;
+    stall_us(50);
+
+    DWORD link = PhyGetLinkState(FALSE);
+    uint32_t speed = (link & XNET_ETHERNET_LINK_10MBPS) ? NVREG_LINKSPEED_10MBPS : NVREG_LINKSPEED_100MBPS;
+    if (link & XNET_ETHERNET_LINK_FULL_DUPLEX) {
+        REG(NvRegDuplexMode) &= NVREG_DUPLEX_MODE_FDMASK;
+    } else {
+        REG(NvRegDuplexMode) |= NVREG_DUPLEX_MODE_HDFLAG;
+    }
+    REG(NvRegIrqMask) = 0;
+    REG(NvRegLinkSpeed) = speed | NVREG_LINKSPEED_FORCE;
+    REG(NvRegTransmitterControl) |= NVREG_XMITCTL_START;
+    REG(NvRegReceiverControl) |= NVREG_RCVCTL_START;
+    REG(NvRegTxRxControl) = NVREG_TXRXCTL_KICK | NVREG_TXRXCTL_GET;
+    netdisk.stats.nic_inits++;
+    g_server_mac_known = false;
+    trace("nic: running, link", link);
+    return true;
+}
+
+static uint8_t *tx_buffer(void)
+{
+    uint32_t i = g_tx_next;
+    ULONG start = now_ms();
+    while (g_tx_ring[i].flags & NV_TX_VALID) {
+        if (now_ms() - start > 200) {
+            g_tx_ring[i].flags = 0;
+            break;
+        }
+        REG(NvRegTxRxControl) = NVREG_TXRXCTL_KICK;
+    }
+    return g_tx_buffers[i];
+}
+
+static void tx_send(uint32_t length)
+{
+    uint32_t i = g_tx_next;
+    if (length < 60) {
+        memset(g_tx_buffers[i] + length, 0, 60 - length);
+        length = 60;
+    }
+    g_tx_ring[i].paddr = MmGetPhysicalAddress(g_tx_buffers[i]);
+    g_tx_ring[i].length = (uint16_t)(length - 1);
+    g_tx_ring[i].flags = NV_TX_VALID | NV_TX_LASTPACKET;
+    g_tx_next = (i + 1) % TX_COUNT;
+    REG(NvRegTxRxControl) = NVREG_TXRXCTL_KICK;
+}
+
+static void eth_header(uint8_t *frame, const uint8_t *dst, uint16_t type)
+{
+    memcpy(frame, dst, 6);
+    memcpy(frame + 6, netdisk.client_mac, 6);
+    frame[12] = (uint8_t)(type >> 8);
+    frame[13] = (uint8_t)type;
+}
+
+static void send_arp(uint16_t op, const uint8_t *target_mac, uint32_t target_ip)
+{
+    static const uint8_t broadcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    static const uint8_t zero[6] = {0};
+    uint8_t *f = tx_buffer();
+    eth_header(f, op == 1 ? broadcast : target_mac, 0x0806);
+    uint8_t *a = f + 14;
+    a[0] = 0, a[1] = 1, a[2] = 0x08, a[3] = 0, a[4] = 6, a[5] = 4, a[6] = 0, a[7] = (uint8_t)op;
+    memcpy(a + 8, netdisk.client_mac, 6);
+    memcpy(a + 14, &netdisk.client_ip, 4);
+    memcpy(a + 18, op == 1 ? zero : target_mac, 6);
+    memcpy(a + 24, &target_ip, 4);
+    tx_send(14 + 28);
+}
+
+static uint16_t ip_checksum(const uint8_t *p, uint32_t length)
+{
+    uint32_t sum = 0;
+    for (uint32_t i = 0; i < length; i += 2) {
+        sum += (uint32_t)p[i] << 8 | p[i + 1];
+    }
+    while (sum >> 16) {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    return (uint16_t)~sum;
+}
+
+static void send_udp(uint32_t op, uint32_t id, uint32_t length, uint64_t offset, const uint8_t *extra, uint32_t extra_length)
+{
+    uint8_t *f = tx_buffer();
+    eth_header(f, netdisk.server_mac, 0x0800);
+    uint8_t *ip = f + 14;
+    uint16_t total = (uint16_t)(20 + 8 + 24 + extra_length);
+    ip[0] = 0x45, ip[1] = 0, ip[2] = (uint8_t)(total >> 8), ip[3] = (uint8_t)total;
+    ip[4] = (uint8_t)(id >> 8), ip[5] = (uint8_t)id, ip[6] = 0x40, ip[7] = 0;
+    ip[8] = 64, ip[9] = 17, ip[10] = 0, ip[11] = 0;
+    memcpy(ip + 12, &netdisk.client_ip, 4);
+    memcpy(ip + 16, &netdisk.server_ip, 4);
+    uint16_t sum = ip_checksum(ip, 20);
+    ip[10] = (uint8_t)(sum >> 8), ip[11] = (uint8_t)sum;
+    uint8_t *udp = ip + 20;
+    *(uint16_t *)udp = be16(netdisk.client_port);
+    *(uint16_t *)(udp + 2) = be16(netdisk.server_port);
+    *(uint16_t *)(udp + 4) = be16((uint16_t)(8 + 24 + extra_length));
+    *(uint16_t *)(udp + 6) = 0;
+    uint8_t *m = udp + 8;
+    put_le32(m, NLU1_MAGIC);
+    put_le32(m + 4, op);
+    put_le32(m + 8, id);
+    put_le32(m + 12, length);
+    put_le32(m + 16, (uint32_t)offset);
+    put_le32(m + 20, (uint32_t)(offset >> 32));
+    memcpy(m + 24, extra, extra_length);
+    tx_send(14 + total);
+}
+
+static void send_request(uint32_t op, uint32_t id, uint32_t length, uint64_t offset)
+{
+    send_udp(op, id, length, offset, NULL, 0);
+    netdisk.stats.requests++;
+}
+
+static bool nic_is_ours(void);
+
+static void send_log(const char *text, uint32_t value)
+{
+    if (!g_server_mac_known || !nic_is_ours()) {
+        return;
+    }
+    uint32_t length = 0;
+    while (text[length] && length < 200) {
+        length++;
+    }
+    send_udp(NLU1_OP_LOG, value, length, 0, (const uint8_t *)text, length);
+}
+
+typedef struct {
+    uint32_t id;
+    uint32_t length;
+    uint64_t received[(NLU1_MAX_READ / NLU1_CHUNK + 63) / 64];
+    uint32_t received_bytes;
+    int32_t status;
+    bool status_set;
+    uint8_t *linear;
+    PFILE_SEGMENT_ELEMENT segments;
+    uint32_t segment_start;
+} transfer_t;
+
+static bool store_page(uint8_t *destination, const uint8_t *data, uint32_t length)
+{
+    if (!MmIsAddressValid(destination)) {
+        trace("store: unmapped destination", (uint32_t)destination);
+        return false;
+    }
+    uint32_t flags, cr0;
+    __asm__ volatile("pushfl; popl %0; cli; movl %%cr0, %1" : "=r"(flags), "=r"(cr0));
+    __asm__ volatile("movl %0, %%cr0" ::"r"(cr0 & ~0x10000u));
+    memcpy(destination, data, length);
+    __asm__ volatile("movl %0, %%cr0; pushl %1; popfl" ::"r"(cr0), "r"(flags) : "memory", "cc");
+    return true;
+}
+
+static bool transfer_store(transfer_t *t, uint32_t at, const uint8_t *data, uint32_t length)
+{
+    while (length) {
+        uint8_t *destination;
+        if (t->linear) {
+            destination = t->linear + at;
+        } else {
+            uint32_t position = t->segment_start + at;
+            destination = (uint8_t *)(uintptr_t)t->segments[position >> 12].Alignment + (position & 0xfff);
+        }
+        uint32_t room = 4096 - ((uintptr_t)destination & 0xfff);
+        uint32_t n = room < length ? room : length;
+        if (!store_page(destination, data, n)) {
+            return false;
+        }
+        at += n;
+        data += n;
+        length -= n;
+    }
+    return true;
+}
+
+static void handle_arp(const uint8_t *a)
+{
+    uint16_t op = (uint16_t)(a[6] << 8 | a[7]);
+    uint32_t sender_ip, target_ip;
+    memcpy(&sender_ip, a + 14, 4);
+    memcpy(&target_ip, a + 24, 4);
+    if (sender_ip == netdisk.server_ip) {
+        memcpy(netdisk.server_mac, a + 8, 6);
+        g_server_mac_known = true;
+    }
+    if (op == 1 && target_ip == netdisk.client_ip) {
+        send_arp(2, a + 8, sender_ip);
+        netdisk.stats.arp_replies++;
+    }
+}
+
+static void handle_udp(const uint8_t *ip, uint32_t length, transfer_t *t)
+{
+    uint32_t header = (ip[0] & 0x0f) * 4;
+    uint32_t total = (uint32_t)ip[2] << 8 | ip[3];
+    uint32_t src;
+    memcpy(&src, ip + 12, 4);
+    if (total > length || header < 20 || src != netdisk.server_ip || (ip[6] & 0x3f) || ip[7]) {
+        return;
+    }
+    const uint8_t *udp = ip + header;
+    if (be16(*(const uint16_t *)(udp + 2)) != netdisk.client_port || total < header + 8 + 20) {
+        return;
+    }
+    const uint8_t *m = udp + 8;
+    uint32_t payload = total - header - 8 - 20;
+    if (!t || get_le32(m) != NLU1_MAGIC || get_le32(m + 4) != t->id) {
+        return;
+    }
+    int32_t status = (int32_t)get_le32(m + 8);
+    uint32_t at = get_le32(m + 12);
+    if (status != 0) {
+        t->status = status;
+        t->status_set = true;
+        return;
+    }
+    if (get_le32(m + 16) != t->length || at % NLU1_CHUNK || at >= t->length || payload > NLU1_CHUNK ||
+        payload != (t->length - at < NLU1_CHUNK ? t->length - at : NLU1_CHUNK)) {
+        return;
+    }
+    uint32_t chunk = at / NLU1_CHUNK;
+    uint64_t bit = 1ull << (chunk % 64);
+    if (t->received[chunk / 64] & bit) {
+        return;
+    }
+    if (g_debug_budget) {
+        g_debug_budget--;
+        trace("udp: chunk at", at);
+    }
+    if (!transfer_store(t, at, m + 20, payload)) {
+        t->status = ND_STATUS_INVALID_USER_BUFFER;
+        t->status_set = true;
+        return;
+    }
+    t->received[chunk / 64] |= bit;
+    t->received_bytes += payload;
+}
+
+static void poll_rx(transfer_t *t)
+{
+    for (int budget = 0; budget < RX_COUNT; budget++) {
+        descriptor_t *d = &g_rx_ring[g_rx_head];
+        uint16_t flags = d->flags;
+        if (flags & NV_RX_AVAIL) {
+            break;
+        }
+        netdisk.stats.rx_frames++;
+        if (g_debug_budget) {
+            g_debug_budget--;
+            trace("rx: frame flags", flags | (uint32_t)d->length << 16);
+        }
+        if ((flags & NV_RX_DESCRIPTORVALID) && !(flags & NV_RX_ERROR_MASK)) {
+            uint32_t length = d->length;
+            if ((flags & NV_RX_SUBTRACT1) && length) {
+                length--;
+            }
+            const uint8_t *f = g_rx_buffers[g_rx_head];
+            uint16_t type = (uint16_t)(f[12] << 8 | f[13]);
+            if (type == 0x0806 && length >= 14 + 28) {
+                handle_arp(f + 14);
+            } else if (type == 0x0800 && length >= 14 + 20 && f[14 + 9] == 17 &&
+                       mac_equal(f, netdisk.client_mac)) {
+                handle_udp(f + 14, length - 14, t);
+            }
+        } else {
+            netdisk.stats.rx_dropped++;
+        }
+        rx_give(g_rx_head);
+        g_rx_head = (g_rx_head + 1) % RX_COUNT;
+        REG(NvRegTxRxControl) = NVREG_TXRXCTL_GET;
+    }
+}
+
+static bool ensure_nic(void)
+{
+    if (!nic_is_ours() && !nic_init()) {
+        return false;
+    }
+    if (g_server_mac_known) {
+        return true;
+    }
+    for (int attempt = 0; attempt < 30 && !g_server_mac_known; attempt++) {
+        trace("arp: request, tick", KeTickCount);
+        send_arp(1, NULL, netdisk.server_ip);
+        ULONG start = now_ms();
+        while (!g_server_mac_known && now_ms() - start < 100) {
+            poll_rx(NULL);
+        }
+    }
+    trace("arp: resolved", g_server_mac_known);
+    return g_server_mac_known;
+}
+
+static int32_t transfer_run(transfer_t *t, uint32_t op, uint64_t offset)
+{
+    if (!ensure_nic()) {
+        return ND_STATUS_DEVICE_NOT_CONNECTED;
+    }
+    t->id = ++g_request_id;
+    ULONG start = now_ms();
+    ULONG wait = 20;
+    send_request(op, t->id, t->length, offset);
+    if (g_debug_budget) {
+        trace("transfer: sent, clock", start);
+    }
+    ULONG sent = start;
+    for (;;) {
+        poll_rx(t);
+        if (t->status_set) {
+            return t->status == ND_STATUS_INVALID_USER_BUFFER ? t->status : ND_STATUS_IO_DEVICE_ERROR;
+        }
+        if (t->received_bytes == t->length) {
+            return STATUS_SUCCESS;
+        }
+        ULONG now = now_ms();
+        if (now - sent >= wait) {
+            if (now - start > netdisk.timeout_ms) {
+                return ND_STATUS_IO_TIMEOUT;
+            }
+            if (!nic_is_ours() && !ensure_nic()) {
+                return ND_STATUS_DEVICE_NOT_CONNECTED;
+            }
+            trace("resend: rx frames so far", netdisk.stats.rx_frames);
+            trace("resend: rx ring head flags", g_rx_ring[g_rx_head].flags);
+            REG(NvRegTxRxControl) = NVREG_TXRXCTL_GET;
+            t->id = ++g_request_id;
+            memset(t->received, 0, sizeof t->received);
+            t->received_bytes = 0;
+            send_request(op, t->id, t->length, offset);
+            netdisk.stats.resends++;
+            wait = wait < 500 ? wait * 2 : 500;
+            sent = now_ms();
+        }
+    }
+}
+
+static int32_t read_into(uint64_t offset, uint32_t length, uint8_t *linear, PFILE_SEGMENT_ELEMENT segments)
+{
+    if (offset + length > netdisk.disk_size || offset + length < offset) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    uint32_t done = 0;
+    while (done < length) {
+        transfer_t t = {0};
+        t.length = length - done < NLU1_MAX_READ ? length - done : NLU1_MAX_READ;
+        t.linear = linear ? linear + done : NULL;
+        t.segments = segments;
+        t.segment_start = done;
+        int32_t status = transfer_run(&t, NLU1_OP_READ, offset + done);
+        if (!NT_SUCCESS(status)) {
+            netdisk.stats.failed_reads++;
+            netdisk.stats.last_status = status;
+            return status;
+        }
+        done += t.length;
+    }
+    netdisk.stats.reads++;
+    netdisk.stats.read_bytes += length;
+    return STATUS_SUCCESS;
+}
+
+static bool lock(void)
+{
+    if (KeGetCurrentIrql() > APC_LEVEL) {
+        netdisk.stats.irql_rejects++;
+        return false;
+    }
+    KeWaitForSingleObject(&g_lock, Executive, KernelMode, FALSE, NULL);
+    return true;
+}
+
+static void unlock(void)
+{
+    KeSetEvent(&g_lock, 0, FALSE);
+}
+
+static int32_t nd_read(uint64_t offset, void *buffer, uint32_t length)
+{
+    if (!lock()) {
+        return ND_STATUS_INVALID_DEVICE_STATE;
+    }
+    int32_t status = read_into(offset, length, buffer, NULL);
+    unlock();
+    return status;
+}
+
+static NTSTATUS complete(PIRP irp, NTSTATUS status, ULONG information)
+{
+    irp->IoStatus.Status = status;
+    irp->IoStatus.Information = information;
+    IofCompleteRequest(irp, 0);
+    return status;
+}
+
+static stack_location_t *current_stack(PIRP irp)
+{
+    return (stack_location_t *)irp->Tail.Overlay.CurrentStackLocation;
+}
+
+static NTSTATUS NTAPI nd_dispatch_success(PDEVICE_OBJECT device, PIRP irp)
+{
+    (void)device;
+    return complete(irp, STATUS_SUCCESS, 0);
+}
+
+static NTSTATUS NTAPI nd_dispatch_create(PDEVICE_OBJECT device, PIRP irp)
+{
+    (void)device;
+    PFILE_OBJECT file = current_stack(irp)->FileObject;
+    if (file) {
+        file->ReadAccess = TRUE;
+    }
+    return complete(irp, STATUS_SUCCESS, 0);
+}
+
+static NTSTATUS NTAPI nd_dispatch_invalid(PDEVICE_OBJECT device, PIRP irp)
+{
+    (void)device;
+    return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
+}
+
+static NTSTATUS NTAPI nd_dispatch_read(PDEVICE_OBJECT device, PIRP irp)
+{
+    (void)device;
+    stack_location_t *s = current_stack(irp);
+    netdisk.stats.last_irp_flags = irp->Flags;
+    memcpy(netdisk.stats.last_stack, s, sizeof netdisk.stats.last_stack);
+    uint32_t length = s->Parameters.Read.Length;
+    uint64_t offset = (uint64_t)s->Parameters.Read.ByteOffsetHigh << 32 | s->Parameters.Read.ByteOffsetLow;
+    if (length == 0) {
+        return complete(irp, STATUS_SUCCESS, 0);
+    }
+    uint8_t *linear = NULL;
+    PFILE_SEGMENT_ELEMENT segments = NULL;
+    if (irp->Flags & IRP_FLAG_SCATTER_GATHER) {
+        segments = irp->SegmentArray;
+    } else if (s->Flags & STACK_FLAG_FROM_CACHE) {
+        linear = (uint8_t *)s->Parameters.Read.BufferOffset;
+    } else {
+        linear = (uint8_t *)irp->UserBuffer + s->Parameters.Read.BufferOffset;
+    }
+    bool verbose = netdisk.stats.reads < 64;
+    if (verbose) {
+        trace("read: flags", irp->Flags);
+        trace("read: offset", (uint32_t)offset);
+        trace("read: length", length);
+        trace("read: stack flags", s->Flags);
+        trace("read: user buffer", (uint32_t)irp->UserBuffer);
+        trace("read: buffer offset", s->Parameters.Read.BufferOffset);
+        trace("read: segment array", (uint32_t)irp->SegmentArray);
+        trace("read: buffer", segments ? (uint32_t)segments[0].Alignment : (uint32_t)linear);
+        trace("read: irql", KeGetCurrentIrql());
+    }
+    if (!lock()) {
+        trace("read: rejected at irql", KeGetCurrentIrql());
+        return complete(irp, ND_STATUS_INVALID_DEVICE_STATE, 0);
+    }
+    int32_t status = read_into(offset, length, linear, segments);
+    if (verbose || !NT_SUCCESS(status)) {
+        trace("read: status", (uint32_t)status);
+    }
+    unlock();
+    return complete(irp, status, NT_SUCCESS(status) ? length : 0);
+}
+
+static NTSTATUS NTAPI nd_dispatch_query(PDEVICE_OBJECT device, PIRP irp)
+{
+    (void)device;
+    stack_location_t *s = current_stack(irp);
+    uint8_t *out = irp->UserBuffer;
+    ULONG information_class = s->Parameters.QueryFile.FileInformationClass;
+    ULONG length = s->Parameters.QueryFile.Length;
+    netdisk.stats.queries++;
+    netdisk.stats.last_query_class = information_class;
+    netdisk.stats.last_query_length = length;
+    switch (information_class) {
+    case FILE_NETWORK_OPEN_INFORMATION_CLASS:
+        if (length < 56) {
+            return complete(irp, ND_STATUS_INFO_LENGTH_MISMATCH, 0);
+        }
+        memset(out, 0, 56);
+        *(uint64_t *)(out + 32) = netdisk.disk_size;
+        *(uint64_t *)(out + 40) = netdisk.disk_size;
+        *(uint32_t *)(out + 48) = FILE_ATTRIBUTE_READONLY;
+        return complete(irp, STATUS_SUCCESS, 56);
+    case FILE_STANDARD_INFORMATION_CLASS:
+        if (length < 24) {
+            return complete(irp, ND_STATUS_INFO_LENGTH_MISMATCH, 0);
+        }
+        memset(out, 0, 24);
+        *(uint64_t *)out = netdisk.disk_size;
+        *(uint64_t *)(out + 8) = netdisk.disk_size;
+        *(uint32_t *)(out + 16) = 1;
+        return complete(irp, STATUS_SUCCESS, 24);
+    default:
+        return complete(irp, STATUS_INVALID_PARAMETER, 0);
+    }
+}
+
+static NTSTATUS create_device(void)
+{
+    KeInitializeEvent(&g_lock, SynchronizationEvent, TRUE);
+    ANSI_STRING name;
+    RtlInitAnsiString(&name, NETDISK_DEVICE_NAME);
+    PDEVICE_OBJECT device;
+    NTSTATUS status = IoCreateDevice(&g_driver, 0, &name, DEVICE_TYPE_NETDISK, FALSE, &device);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    device->Flags |= DEVICE_FLAG_DIRECT_IO;
+    device->AlignmentRequirement = 1;
+    device->SectorSize = 2048;
+    device->Flags &= ~DEVICE_FLAG_INITIALIZING;
+    g_device = device;
+    return STATUS_SUCCESS;
+}
+
+static bool launching_disc(void)
+{
+    static const char prefix[] = "\\Device\\CdRom0";
+    PLAUNCH_DATA_PAGE page = LaunchDataPage;
+    if (!page) {
+        return false;
+    }
+    for (size_t i = 0; i < sizeof prefix - 1; i++) {
+        char c = page->Header.szLaunchPath[i];
+        if ((c >= 'A' && c <= 'Z' ? c + 32 : c) != (prefix[i] >= 'A' && prefix[i] <= 'Z' ? prefix[i] + 32 : prefix[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void __cdecl netdisk_boot(void)
+{
+    netdisk.stats.boots++;
+    g_device = NULL;
+    if (!netdisk.device_on_every_boot && !launching_disc()) {
+        netdisk.stats.last_status = STATUS_SUCCESS;
+        trace("boot: not a disc launch, no device", (uint32_t)LaunchDataPage);
+        return;
+    }
+    netdisk.stats.last_status = create_device();
+    g_debug_budget = 40;
+    trace("boot: device", (uint32_t)netdisk.stats.last_status);
+    trace("boot: rx head flags", g_rx_ring[g_rx_head].flags);
+    trace("boot: nic ours", nic_is_ours());
+}
+
+static int32_t nd_install(void)
+{
+    trace("install: creating device", (uint32_t)g_device);
+    NTSTATUS status = g_device ? STATUS_SUCCESS : create_device();
+    trace("install: device status", (uint32_t)status);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    if (!lock()) {
+        return ND_STATUS_INVALID_DEVICE_STATE;
+    }
+    if (!nic_init()) {
+        unlock();
+        return ND_STATUS_DEVICE_NOT_CONNECTED;
+    }
+    uint8_t info[16];
+    netdisk.disk_size = sizeof info;
+    transfer_t t = {.length = sizeof info, .linear = info};
+    trace("install: info request", 0);
+    status = transfer_run(&t, NLU1_OP_INFO, 0);
+    trace("install: info status", (uint32_t)status);
+    if (NT_SUCCESS(status)) {
+        netdisk.disk_size = (uint64_t)get_le32(info) | (uint64_t)get_le32(info + 4) << 32;
+        netdisk.disk_crc32 = get_le32(info + 12);
+    } else {
+        netdisk.disk_size = 0;
+    }
+    unlock();
+    return status;
+}
+
+static int32_t nd_uninstall(void)
+{
+    if (!lock()) {
+        return ND_STATUS_INVALID_DEVICE_STATE;
+    }
+    if (nic_is_ours()) {
+        nic_stop();
+        REG(NvRegTxRingPhysAddr) = 0;
+        REG(NvRegRxRingPhysAddr) = 0;
+    }
+    if (g_device) {
+        IoDeleteDevice(g_device);
+        g_device = NULL;
+    }
+    return STATUS_SUCCESS;
+}

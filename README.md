@@ -2,7 +2,7 @@
 
 Xbox Netloader investigates an OPL-style network disc loader for a softmodded original Xbox. The target is a stock 64 MB console that reads game sectors from a server while a retail game runs.
 
-The project contains research, a staged prototype plan, a read-only image server, and a network probe XBE. The probe has read and verified a remote test image on the real console while running as an ordinary title. There is no resident loader yet. No retail game has run through this project.
+The project runs retail games from disc images on a Linux host. On the development console (kernel 5838, Rocky5 softmod with NKPatcher 11 U04, 64 MiB), Touge R and Thousand Land booted and played with every sector read over the network. Results are in `docs/results/`. Failure handling, other kernels and title networking are not done yet.
 
 ## Start here
 
@@ -21,6 +21,20 @@ make check
 ```
 
 This runs the server tests, then verifies each research file against its recorded SHA-256 hash. The snapshot check covers local integrity only. It does not authenticate upstream code.
+
+## Launch a game from the network
+
+```sh
+python3 host/nlserve.py --image game.iso --trace --log local/runs/server.jsonl
+make xbe
+printf 'ip=<console ip>\r\nserver=<server ip>\r\nmode=launch\r\n' > local/netlaunch.txt
+XBOX_FTP_USER=... XBOX_FTP_PASSWORD=... python3 host/xbox_deploy.py --host <console ip> \
+  build/netlaunch/default.xbe=netlaunch/default.xbe local/netlaunch.txt=netlaunch/netlaunch.txt \
+  --launch netlaunch/default.xbe
+python3 host/trace_view.py local/runs/server.jsonl
+```
+
+The launcher refuses to install unless it finds kernel 5838 and NKPatcher's virtual DVD hook. `mode=test` with `relaunch-verify` runs the pattern self-test (serve `--pattern 134217728`) instead of launching. The module sends its traces to the server log.
 
 ## Run the network probe
 

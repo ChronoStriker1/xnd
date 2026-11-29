@@ -4,11 +4,9 @@ The first result is a real softmodded Xbox reading remote disc sectors after a t
 
 ## Current state
 
-Research and source snapshots are available. The source-integrity checker runs locally.
+Stages 1 to 4 pass on the development console (kernel 5838, NKP-V11_U04, 64 MiB). Two retail games booted and played from images served over UDP by `host/nlserve.py`. See `docs/results/2026-11-29-network-games.md`. Stage 5 (failure and lifecycle checks) has not started, and returning to the dashboard after a network game needs a retest.
 
-A dashboard-launched test XBE (`xbox/netprobe`) reads a remote image over the NLR1 range protocol (`docs/protocol.md`) from `host/nlserve.py` and verifies every byte. It passed twice on the development console. See `docs/results/2026-11-29-netprobe.md`. No resident backend or kernel extension exists yet, so stages 1 and 2 remain open.
-
-Console service discovery is separate from a streaming prototype. A working FTP connection demonstrates only that the current dashboard exposes FTP.
+The working design: `xbox/netlaunch` loads `xbox/netdisk` into persistent memory, chains it into NKPatcher's CD-ROM creation hook, and attaches `\Device\NetDisk0` as NKPatcher's image slice. The module drives the NIC by polling, with no interrupts or threads, and speaks NLU1 (`docs/protocol.md`).
 
 ## 1. Establish a reproducible local-disc baseline
 

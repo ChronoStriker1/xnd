@@ -1,17 +1,17 @@
-"""Upload a test XBE to its own directory on the Xbox over FTP, read it back, and optionally launch it.
+"""Copy test files to the Xbox over FTP under /E/Netloader, read them back, and optionally launch an XBE.
 
-Credentials come from XBOX_FTP_USER and XBOX_FTP_PASSWORD. Deployments go under /E/Netloader only.
+Credentials come from XBOX_FTP_USER and XBOX_FTP_PASSWORD.
 """
 
 import argparse
 import ftplib
 import hashlib
-import io
 import os
 from pathlib import PurePosixPath, Path
 import sys
 
 ROOT = PurePosixPath("/E/Netloader")
+CHUNK = 1 << 20
 
 
 def ensure_dirs(ftp, path):
@@ -25,48 +25,69 @@ def ensure_dirs(ftp, path):
 
 
 def names(ftp, directory):
+    ftp.cwd(str(directory))
     lines = []
-    ftp.retrlines(f"LIST {directory}", lines.append)
-    return {line.split(None, 8)[8] for line in lines if len(line.split(None, 8)) == 9}
+    ftp.retrlines("LIST", lines.append)
+    return {parts[8] for parts in (line.split(None, 8) for line in lines) if len(parts) == 9}
 
 
-def deploy(ftp, local, name):
-    target_dir = ROOT / name
-    data = local.read_bytes()
-    digest = hashlib.sha256(data).hexdigest()
-    ensure_dirs(ftp, target_dir)
-    staging, final = target_dir / "default.xbe.part", target_dir / "default.xbe"
-    ftp.storbinary(f"STOR {staging}", io.BytesIO(data))
-    if "default.xbe" in names(ftp, target_dir):
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def put(ftp, local, relative):
+    """Upload under a temporary name, rename into place, and verify a full read-back."""
+    final = ROOT / relative
+    if final.suffix == "":
+        raise ValueError("UnleashX turns extensionless uploads into directories; give the file an extension")
+    ensure_dirs(ftp, final.parent)
+    staging = final.with_name(final.name + ".part")
+    expected = sha256_file(local)
+    with local.open("rb") as handle:
+        ftp.storbinary(f"STOR {staging}", handle, blocksize=CHUNK)
+    if final.name in names(ftp, final.parent):
         ftp.delete(str(final))
     ftp.rename(str(staging), str(final))
-    readback = io.BytesIO()
-    ftp.retrbinary(f"RETR {final}", readback.write)
-    if hashlib.sha256(readback.getvalue()).hexdigest() != digest:
+    digest = hashlib.sha256()
+    ftp.retrbinary(f"RETR {final}", digest.update, blocksize=CHUNK)
+    if digest.hexdigest() != expected:
         raise RuntimeError(f"read-back of {final} does not match {local}")
-    return final, digest, len(data)
+    return final, expected, local.stat().st_size
+
+
+def windows_path(final):
+    return final.parts[1] + ":\\" + "\\".join(final.parts[2:])
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("xbe", type=Path)
-    parser.add_argument("--name", required=True, help="subdirectory of /E/Netloader")
     parser.add_argument("--host", required=True)
-    parser.add_argument("--launch", action="store_true", help="launch with the FTP server's SITE EXEC command")
+    parser.add_argument("--launch", metavar="RELATIVE_XBE", help="after uploading, launch this XBE with SITE EXEC")
+    parser.add_argument("files", nargs="*", metavar="LOCAL=RELATIVE",
+                        help="copy LOCAL to /E/Netloader/RELATIVE")
     args = parser.parse_args(argv)
-    if "/" in args.name or args.name in {"", ".", ".."}:
-        parser.error("--name must be a single directory name")
+    pairs = []
+    for spec in args.files:
+        local, _, relative = spec.partition("=")
+        rel = PurePosixPath(relative)
+        if not relative or rel.is_absolute() or ".." in rel.parts:
+            parser.error(f"bad destination in {spec!r}")
+        pairs.append((Path(local), rel))
 
     ftp = ftplib.FTP()
-    ftp.connect(args.host, 21, timeout=30)
+    ftp.connect(args.host, 21, timeout=60)
     if "UnleashX FTP Server" not in ftp.getwelcome():
         raise RuntimeError("unexpected FTP server identity")
     ftp.login(os.environ["XBOX_FTP_USER"], os.environ["XBOX_FTP_PASSWORD"])
-    final, digest, size = deploy(ftp, args.xbe, args.name)
-    print(f"uploaded and read back {final} ({size} bytes, sha256 {digest})", flush=True)
+    for local, relative in pairs:
+        final, digest, size = put(ftp, local, relative)
+        print(f"uploaded and read back {final} ({size} bytes, sha256 {digest})", flush=True)
     if args.launch:
-        windows_path = "E:\\" + "\\".join(final.parts[2:])
-        print(ftp.sendcmd(f"SITE EXEC {windows_path}"), flush=True)
+        print(ftp.sendcmd(f"SITE EXEC {windows_path(ROOT / args.launch)}"), flush=True)
     else:
         ftp.quit()
     return 0

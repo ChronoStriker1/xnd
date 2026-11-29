@@ -1,10 +1,11 @@
-"""Serve one read-only image over the NLR1 range protocol (docs/protocol.md)."""
+"""Serve one read-only image over the NLR1 (TCP) and NLU1 (UDP) range protocols (docs/protocol.md)."""
 
 import argparse
 from functools import lru_cache
 import json
 import os
 from pathlib import Path
+import socket
 import socketserver
 import struct
 import sys
@@ -13,6 +14,10 @@ import time
 import zlib
 
 MAGIC = b"NLR1"
+UDP_MAGIC = b"NLU1"
+UDP_HEADER = struct.Struct("<4sIiII")
+UDP_MAX_READ = 32768
+UDP_CHUNK = 1024
 REQUEST = struct.Struct("<4sIIIQ")
 RESPONSE = struct.Struct("<4sIiI")
 INFO_PAYLOAD = struct.Struct("<QII")
@@ -142,6 +147,52 @@ class Handler(socketserver.BaseRequestHandler):
             server.log({"event": "disconnect", "peer": peer, **stats})
 
 
+def udp_replies(image, data):
+    """Return the datagrams answering one NLU1 request, or None to ignore it."""
+    if len(data) != REQUEST.size:
+        return None
+    magic, op, request_id, length, offset = REQUEST.unpack(data)
+    if magic != UDP_MAGIC:
+        return None
+    if op == OP_INFO:
+        body = INFO_PAYLOAD.pack(image.size, image.kind, image.crc32)
+        return [UDP_HEADER.pack(UDP_MAGIC, request_id, OK, 0, len(body)) + body]
+    if op != OP_READ or not 0 < length <= UDP_MAX_READ:
+        return [UDP_HEADER.pack(UDP_MAGIC, request_id, BAD_REQUEST, 0, length)]
+    if offset + length > image.size:
+        return [UDP_HEADER.pack(UDP_MAGIC, request_id, OUT_OF_RANGE, 0, length)]
+    try:
+        body = image.read(offset, length)
+    except OSError:
+        return [UDP_HEADER.pack(UDP_MAGIC, request_id, IO_ERROR, 0, length)]
+    return [UDP_HEADER.pack(UDP_MAGIC, request_id, OK, at, length) + body[at:at + UDP_CHUNK]
+            for at in range(0, length, UDP_CHUNK)]
+
+
+def serve_udp(sock, image, log, trace):
+    while True:
+        data, peer = sock.recvfrom(2048)
+        if len(data) > REQUEST.size and data[:4] == UDP_MAGIC and REQUEST.unpack_from(data)[1] == OP_LOG:
+            value = REQUEST.unpack_from(data)[2]
+            log({"event": "xbox-trace", "peer": peer[0], "text": data[REQUEST.size:].decode("utf-8", "replace"),
+                 "value": f"{value:08x}"})
+            continue
+        replies = udp_replies(image, data)
+        if replies is None:
+            log({"event": "udp-ignored", "peer": peer[0], "bytes": len(data)})
+            continue
+        for reply in replies:
+            sock.sendto(reply, peer)
+        _, op, request_id, length, offset = REQUEST.unpack(data)
+        status = UDP_HEADER.unpack_from(replies[0])[2]
+        if status != OK:
+            log({"event": "udp-error", "peer": peer[0], "op": op, "id": request_id,
+                 "offset": offset, "length": length, "status": status})
+        elif trace:
+            log({"event": "udp-request", "peer": peer[0], "op": op, "id": request_id,
+                 "offset": offset, "length": length})
+
+
 class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -176,6 +227,10 @@ def main(argv=None):
 
     image = FileImage(args.image) if args.image else PatternImage(args.pattern)
     with Server((args.bind, args.port), image, args.log, args.trace) as server:
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)
+        udp.bind((args.bind, args.port))
+        threading.Thread(target=serve_udp, args=(udp, image, server.log, args.trace), daemon=True).start()
         server.log({"event": "listening", "port": server.server_address[1], "size": image.size,
                     "kind": image.kind, "crc32": f"{image.crc32:08x}"})
         try:

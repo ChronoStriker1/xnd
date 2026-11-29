@@ -56,3 +56,21 @@ repeat 512 times:
 ```
 
 An image whose size is not a multiple of 2048 ends with a truncated sector.
+
+## NLU1 over UDP
+
+The resident network disk uses NLU1. It runs on the same port as NLR1, over UDP, because the resident driver has no TCP stack. Each request is one datagram with the NLR1 request layout and magic `NLU1`. Only `INFO` and `READ` exist, and a `READ` asks for 1 to 32768 bytes.
+
+Each reply datagram starts with a 20-byte header:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | magic `NLU1` |
+| 4 | 4 | request ID |
+| 8 | 4 | status, as in NLR1 |
+| 12 | 4 | offset of this chunk within the requested range |
+| 16 | 4 | requested length |
+
+A successful `READ` is answered with one datagram per 1024-byte chunk, the last one possibly shorter. An error is one datagram with no payload. The `INFO` reply is one datagram carrying the 16-byte `INFO` payload.
+
+The client tracks which chunks arrived. If the range is incomplete after a timeout, it repeats the request under a new ID and discards late replies to the old one. The server keeps no state, so a repeated request is harmless. A read succeeds only when every chunk has arrived. It fails with an error after 30 seconds without completion.

@@ -90,5 +90,28 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(sock.recv(1), b"")
 
 
+class UdpTest(unittest.TestCase):
+    def request(self, op, request_id, length, offset):
+        return struct.pack("<4sIIIQ", b"NLU1", op, request_id, length, offset)
+
+    def test_read_is_chunked_and_complete(self):
+        image = nlserve.PatternImage(10 * 2048)
+        replies = nlserve.udp_replies(image, self.request(2, 7, 2500, 100))
+        self.assertEqual(len(replies), 3)
+        data = b""
+        for at, reply in zip((0, 1024, 2048), replies):
+            self.assertEqual(struct.unpack_from("<4sIiII", reply), (b"NLU1", 7, 0, at, 2500))
+            data += reply[20:]
+        self.assertEqual(data, nlserve.pattern_sector(0)[100:] + nlserve.pattern_sector(1)[:552])
+
+    def test_info_and_errors(self):
+        image = nlserve.PatternImage(4096)
+        info = nlserve.udp_replies(image, self.request(1, 1, 0, 0))
+        self.assertEqual(struct.unpack("<QII", info[0][20:]), (4096, 0, image.crc32))
+        self.assertEqual(struct.unpack_from("<4sIiII", nlserve.udp_replies(image, self.request(2, 2, 1, 4096))[0])[2], 2)
+        self.assertEqual(struct.unpack_from("<4sIiII", nlserve.udp_replies(image, self.request(2, 3, 32769, 0))[0])[2], 1)
+        self.assertIsNone(nlserve.udp_replies(image, b"NLR1" + bytes(20)))
+
+
 if __name__ == "__main__":
     unittest.main()
