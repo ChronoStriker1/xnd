@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 #define NETDISK_MAGIC 0x4B53444Eu
-#define NETDISK_ABI 3
+#define NETDISK_ABI 4
 #define NETDISK_DEVICE_NAME "\\Device\\NetDisk0"
 
 #define NLU2_MAGIC 0x32554C4Eu
@@ -44,6 +44,7 @@ typedef struct {
     uint32_t image_base;
     uint32_t image_size;
     uint32_t next_boot_target;
+    uint32_t build_id;
 
     uint32_t client_ip;
     uint32_t netmask;

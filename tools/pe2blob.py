@@ -5,6 +5,7 @@ ordinal, and the RVA of the exported `netdisk` structure.
 """
 
 import struct
+import zlib
 import sys
 from pathlib import Path
 
@@ -85,6 +86,7 @@ def emit(image_base, image_size, image, relocs, imports, exports):
         f"#define NETDISK_IMAGE_BASE 0x{image_base:08X}u",
         f"#define NETDISK_IMAGE_SIZE 0x{image_size:08X}u",
         f"#define NETDISK_EXPORT_RVA 0x{exports['netdisk']:08X}u",
+        f"#define NETDISK_BUILD_ID 0x{zlib.crc32(image):08X}u",
         f"static const uint8_t netdisk_image[{len(image)}] = {{",
     ]
     for i in range(0, len(image), 16):

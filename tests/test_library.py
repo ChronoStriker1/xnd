@@ -63,6 +63,17 @@ class LibraryTest(unittest.TestCase):
         self.assertEqual(record[6].rstrip(b"\0"), b"Touge R")
         self.assertEqual(record[12].rstrip(b"\0"), b"touge.iso")
 
+    def test_image_files_recurse_dedupe_and_sort(self):
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            (Path(a) / "sub").mkdir()
+            (Path(a) / "sub" / "Zeta.iso").write_bytes(b"z")
+            (Path(a) / "alpha.XISO").write_bytes(b"a")
+            (Path(a) / "notes.txt").write_bytes(b"n")
+            (Path(a) / "half.iso.part").write_bytes(b"p")
+            (Path(b) / "link.iso").symlink_to(Path(a) / "alpha.XISO")
+            names = [p.name for p in library.image_files([a, b])]
+            self.assertEqual(names, ["alpha.XISO", "Zeta.iso"])
+
     def test_text_never_splits_utf8(self):
         self.assertEqual(library.text("峠R", 4), "峠".encode())
 

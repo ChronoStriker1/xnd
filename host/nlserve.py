@@ -260,7 +260,8 @@ def main(argv=None):
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--image", type=Path, help="serve this file read-only as volume 0")
     source.add_argument("--pattern", type=int, metavar="BYTES", help="serve the test pattern as volume 0")
-    source.add_argument("--library", type=Path, help="serve every XISO in this folder, with a game catalog")
+    source.add_argument("--library", type=Path, action="append",
+                        help="serve every image under this folder (repeatable), with a game catalog")
     parser.add_argument("--bind", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=37100)
     parser.add_argument("--log", type=Path, help="also append JSON lines to this file")

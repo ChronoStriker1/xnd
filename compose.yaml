@@ -1,0 +1,24 @@
+services:
+  nlserve:
+    build: .
+    image: xbox-netloader:local
+    container_name: xbox-netloader
+    network_mode: host
+    restart: unless-stopped
+    user: "${PUID:-99}:${PGID:-100}"
+    env_file: .env
+    volumes:
+      - ${LIBRARY_1:?set LIBRARY_1 in .env}:/library/1:ro
+      - ${LIBRARY_2:-./empty-library}:/library/2:ro
+      - ${CACHE_DIR:-./cache}:/cache
+    command:
+      - --library
+      - /library/1
+      - --library
+      - /library/2
+      - --metadata-cache
+      - /cache/metadata
+      - --log
+      - /cache/server.jsonl
+      - --port
+      - "${NLSERVE_PORT:-37100}"

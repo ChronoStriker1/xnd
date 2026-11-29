@@ -132,7 +132,7 @@ static netdisk_t *find_module(uint32_t stub)
     }
     uint32_t next_slot = *(const uint32_t *)(p + 12);
     netdisk_t *m = (netdisk_t *)(next_slot - NETDISK_NEXT_TARGET_OFFSET);
-    if (m->magic != NETDISK_MAGIC || (uint32_t)m->boot_stub != stub) {
+    if (m->magic != NETDISK_MAGIC || stub < m->image_base || stub - m->image_base >= m->image_size) {
         return NULL;
     }
     return m;
@@ -227,23 +227,39 @@ static netdisk_t *install(void)
         return NULL;
     }
     netdisk_t *old = find_module(current);
-    uint32_t nkpatcher = old ? old->next_boot_target : current;
-    if (old) {
-        say("replacing resident module at %08x (boots %u)\n", old->image_base, old->stats.boots);
-        int32_t status = old->uninstall();
-        if (!NT_SUCCESS(status)) {
-            say("old module uninstall failed: %08x\n", status);
+    uint32_t nkpatcher = current;
+    for (netdisk_t *link; (link = find_module(nkpatcher));) {
+        nkpatcher = link->next_boot_target;
+    }
+    netdisk_t *m;
+    if (old && old->abi == NETDISK_ABI && old->build_id == NETDISK_BUILD_ID) {
+        say("reusing resident module at %08x (boots %u)\n", old->image_base, old->stats.boots);
+        m = old;
+    } else {
+        if (old && old->abi == NETDISK_ABI) {
+            say("replacing resident module at %08x (boots %u)\n", old->image_base, old->stats.boots);
+            int32_t status = old->uninstall();
+            if (!NT_SUCCESS(status)) {
+                say("old module uninstall failed: %08x\n", status);
+                return NULL;
+            }
+            write_jmp(CDROM_CREATE_5838, nkpatcher);
+            void *base = (void *)old->image_base;
+            MmPersistContiguousMemory(base, old->image_size, FALSE);
+            MmFreeContiguousMemory(base);
+        } else if (old) {
+            say("unhooking resident module at %08x with ABI %u; its memory stays reserved until a cold boot\n",
+                old->image_base, old->abi);
+            write_jmp(CDROM_CREATE_5838, nkpatcher);
+        }
+        m = load_module();
+        if (!m) {
+            say("module load failed\n");
             return NULL;
         }
-        write_jmp(CDROM_CREATE_5838, nkpatcher);
+        m->build_id = NETDISK_BUILD_ID;
+        say("module at %08x, %u bytes\n", m->image_base, m->image_size);
     }
-
-    netdisk_t *m = load_module();
-    if (!m) {
-        say("module load failed\n");
-        return NULL;
-    }
-    say("module at %08x, %u bytes\n", m->image_base, m->image_size);
     m->next_boot_target = nkpatcher;
     if (!configure_network(m)) {
         return NULL;
@@ -257,7 +273,9 @@ static netdisk_t *install(void)
         return NULL;
     }
     say("disk %llu bytes, crc32 %08x\n", m->disk_size, m->disk_crc32);
-    write_jmp(CDROM_CREATE_5838, (uint32_t)m->boot_stub);
+    if (m != old) {
+        write_jmp(CDROM_CREATE_5838, (uint32_t)m->boot_stub);
+    }
     say("boot hook installed, NKPatcher continues at %08x\n", nkpatcher);
     return m;
 }

@@ -48,6 +48,10 @@ Every outstanding read must complete with verified bytes or an explicit error. R
 
 Broaden the console, kernel, and game matrix after these checks pass. Direct SMB2 access, compression, and concurrent online play are later work.
 
+## Later features
+
+- Serve `.ZAR` compressed Xbox images once uncompressed images are solid (requested 2026-11-29).
+
 ## Decisions still open
 
 - Whether NKPatcher integration provides a maintainable resident runtime or an integrated BFM kernel is preferable.

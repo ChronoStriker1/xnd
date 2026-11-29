@@ -240,13 +240,20 @@ def cover_pixels(image_bytes):
     return result.stdout if result.returncode == 0 and len(result.stdout) == expected else b""
 
 
-def scan(folder, metadata, log=print):
-    games = []
+def image_files(folders):
     seen = set()
-    for path in sorted(Path(folder).iterdir(), key=lambda p: p.name.lower()):
-        if path.suffix.lower() not in IMAGE_SUFFIXES or not path.is_file() or path.resolve() in seen:
-            continue
-        seen.add(path.resolve())
+    found = []
+    for folder in folders:
+        for path in Path(folder).rglob("*"):
+            if path.suffix.lower() in IMAGE_SUFFIXES and path.is_file() and path.resolve() not in seen:
+                seen.add(path.resolve())
+                found.append(path)
+    return sorted(found, key=lambda p: p.name.lower())
+
+
+def scan(folders, metadata, log=print):
+    games = []
+    for path in image_files(folders):
         try:
             probed = probe_image(path)
         except (OSError, ValueError, struct.error, UnicodeDecodeError) as error:

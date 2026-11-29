@@ -22,9 +22,20 @@ make check
 
 This runs the server tests, then verifies each research file against its recorded SHA-256 hash. The snapshot check covers local integrity only. It does not authenticate upstream code.
 
+## Run the server in Docker
+
+The server image needs only Python and `ffmpeg`. On the host that holds the games:
+
+1. Copy `.env.example` to `.env` next to `compose.yaml` and set the library folders, the cache folder and the IGDB client ID and secret. `.env` is ignored by Git; never commit it.
+2. From a checkout, run `tools/deploy_compose.sh <ssh host> <folder>`. It copies the tracked server files to the folder and runs `docker compose -p xbox-netloader up -d --build`.
+
+The container uses host networking so the console can reach UDP and TCP port 37100 directly. It mounts both library folders read-only and runs as `PUID:PGID` (99:100, Unraid's `nobody:users`, by default). Images must be uncompressed XISO or Redump ISO files; unpack ZIP archives first.
+
+On Unraid with the Compose Manager plugin, register the folder as an indirect project so it appears in the Docker tab and starts with the array: create `/boot/config/plugins/compose.manager/projects/xbox-netloader/` containing `indirect` (the folder path), `indirect_mode` (`folder`), `name` and `project_name` (`xbox-netloader`), and `autostart` (`true`).
+
 ## Pick a game from the network
 
-Put XISO or Redump images (or links to them) in one folder and serve it:
+Put XISO or Redump images (or links to them) in one or more folders and serve them:
 
 ```sh
 python3 host/nlserve.py --library ~/xbox-games --igdb-credentials ~/.config/xbox-netloader/igdb \
