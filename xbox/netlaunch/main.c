@@ -23,7 +23,7 @@ typedef struct {
     uint32_t mode;
 } launch_data_t;
 
-enum { MODE_TEST = 1, MODE_VERIFY = 2, MODE_LAUNCH = 3, MODE_MENU = 4 };
+enum { MODE_TEST = 1, MODE_VERIFY = 2, MODE_LAUNCH = 3, MODE_MENU = 4, MODE_CRC = 5 };
 
 static char g_server[32];
 static char g_ip[32];
@@ -31,6 +31,9 @@ static char g_netmask[32] = "255.255.255.0";
 static int g_port = 37100;
 static int g_mode = MODE_MENU;
 static uint32_t g_volume;
+static uint32_t g_read_timeout_s = 60;
+static uint64_t g_range_start, g_range_end;
+static char g_slice[260] = NETDISK_DEVICE_NAME;
 static bool g_relaunch_verify;
 
 static FILE *g_log;
@@ -90,8 +93,17 @@ static void read_config(void)
             g_mode = MODE_TEST;
         } else if (strcmp(line, "mode=launch") == 0) {
             g_mode = MODE_LAUNCH;
+        } else if (strncmp(line, "crc=", 4) == 0) {
+            g_mode = MODE_CRC;
+            char *end;
+            g_range_start = strtoull(line + 4, &end, 0);
+            g_range_end = strtoull(end + 1, NULL, 0);
         } else if (strcmp(line, "mode=menu") == 0) {
             g_mode = MODE_MENU;
+        } else if (strncmp(line, "read_timeout=", 13) == 0) {
+            g_read_timeout_s = (uint32_t)atoi(line + 13);
+        } else if (strncmp(line, "slice=", 6) == 0) {
+            strncpy(g_slice, line + 6, sizeof g_slice - 1);
         } else if (strncmp(line, "volume=", 7) == 0) {
             g_volume = (uint32_t)strtoul(line + 7, NULL, 0);
         } else if (strcmp(line, "relaunch-verify") == 0) {
@@ -156,7 +168,7 @@ static void write_jmp(uint32_t at, uint32_t target)
 
 static netdisk_t *load_module(void)
 {
-    uint8_t *base = MmAllocateContiguousMemoryEx(NETDISK_IMAGE_SIZE, 0, 0x03FFFFFF, 0, PAGE_READWRITE);
+    uint8_t *base = MmAllocateContiguousMemoryEx(NETDISK_IMAGE_SIZE, 0x00100000, 0x00FFFFFF, 0, PAGE_READWRITE);
     if (!base) {
         say("contiguous allocation of %u bytes failed\n", NETDISK_IMAGE_SIZE);
     }
@@ -265,6 +277,7 @@ static netdisk_t *install(void)
         return NULL;
     }
     m->volume = g_mode == MODE_MENU ? NETDISK_CATALOG_VOLUME : g_volume;
+    m->game_timeout_ms = g_read_timeout_s * 1000;
     m->log = module_log;
     int32_t status = m->install();
     m->log = NULL;
@@ -425,7 +438,7 @@ static bool attach_netdisk(void)
         ULONG num_slices;
         ANSI_STRING slice;
     } input = {.num_slices = 1};
-    RtlInitAnsiString(&input.slice, NETDISK_DEVICE_NAME);
+    RtlInitAnsiString(&input.slice, g_slice);
     ANSI_STRING name;
     RtlInitAnsiString(&name, "\\Device\\CdRom1");
     OBJECT_ATTRIBUTES attributes;
@@ -439,7 +452,7 @@ static bool attach_netdisk(void)
                                        sizeof input, NULL, 0);
         NtClose(handle);
     }
-    say("attach %s: %08x\n", NETDISK_DEVICE_NAME, status);
+    say("attach %s: %08x\n", g_slice, status);
     return NT_SUCCESS(status);
 }
 
@@ -473,6 +486,36 @@ int main(void)
     if (!m) {
         say("RESULT FAIL\n");
         finish(60);
+    }
+    if (g_mode == MODE_CRC) {
+        ANSI_STRING name;
+        RtlInitAnsiString(&name, NETDISK_DEVICE_NAME);
+        OBJECT_ATTRIBUTES attributes;
+        InitializeObjectAttributes(&attributes, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+        HANDLE handle;
+        IO_STATUS_BLOCK io;
+        PFILE_OBJECT file;
+        NTSTATUS status = NtCreateFile(&handle, FILE_READ_DATA | SYNCHRONIZE, &attributes, &io, NULL, 0,
+                                       FILE_SHARE_READ, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE);
+        if (NT_SUCCESS(status)) {
+            status = ObReferenceObjectByHandle(handle, &IoFileObjectType, (PVOID *)&file);
+        }
+        uint32_t crc = 0;
+        m->log = module_log;
+        for (uint64_t at = g_range_start; NT_SUCCESS(status) && at < g_range_end; at += 4096) {
+            ULONG length = g_range_end - at < 4096 ? (ULONG)(g_range_end - at) : 4096, done = 0;
+            status = device_read(file->DeviceObject, g_buffer, length, at, &done);
+            if (NT_SUCCESS(status) && done != length) {
+                status = STATUS_UNSUCCESSFUL;
+            }
+            crc = nlr1_crc32(crc, g_buffer, length);
+            if ((at & 0xFFFFFF) == 0) {
+                say("at %llx, tick %u\n", at, KeTickCount);
+            }
+        }
+        m->log = NULL;
+        say("crc32 of volume %u [%llx, %llx): %08x, status %08x\n", g_volume, g_range_start, g_range_end, crc, status);
+        finish(30);
     }
     if (g_mode == MODE_TEST) {
         bool ok = verify_device(m);
@@ -509,6 +552,7 @@ int main(void)
     }
     say("launching the network disc in 3 s\n");
     pause_seconds(3);
+    m->quiesce();
     launch("\\Device\\CdRom0;default.xbe", NULL);
     return 0;
 }

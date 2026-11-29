@@ -7,6 +7,11 @@ services:
     restart: unless-stopped
     user: "${PUID:-99}:${PGID:-100}"
     env_file: .env
+    logging:
+      driver: json-file
+      options:
+        max-size: 20m
+        max-file: "5"
     volumes:
       - ${LIBRARY_1:?set LIBRARY_1 in .env}:/library/1:ro
       - ${LIBRARY_2:-./empty-library}:/library/2:ro
@@ -18,7 +23,6 @@ services:
       - /library/2
       - --metadata-cache
       - /cache/metadata
-      - --log
-      - /cache/server.jsonl
+      - --trace
       - --port
       - "${NLSERVE_PORT:-37100}"

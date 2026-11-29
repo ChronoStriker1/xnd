@@ -44,6 +44,10 @@ python3 host/nlserve.py --library ~/xbox-games --igdb-credentials ~/.config/xbox
 
 The server reads each image's `default.xbe` certificate for its title ID, turns that into a serial such as `AT-001`, and looks the game up in [xemu's xdb](https://github.com/xemu-project/xdb) (name, region, cover), [GameDB-XBOX](https://github.com/niemasd/GameDB-XBOX) (release date) and, with credentials, [IGDB](https://api-docs.igdb.com/) (genres, developer, publisher, summary, box art). Downloads are cached under `~/.cache/xbox-netloader/metadata`; `--offline` uses only the cache. The IGDB credentials file holds a Twitch client ID and secret on separate lines and must stay out of the repository. Covers are scaled with `ffmpeg` when it is installed.
 
+To put the picker on the dashboard, copy `build/netlaunch/default.xbe`, the two DejaVu fonts and a `netlaunch.txt` to `E:\Applications\Netloader` (`host/xbox_deploy.py --root /E/Applications/Netloader`). The Rocky5 dashboard lists it under Applications.
+
+`netlaunch.txt` takes `ip=`, `netmask=`, `server=`, `port=` and `read_timeout=` (seconds a game read keeps retrying while the server is unreachable before failing like an unreadable disc; default 60, 0 retries forever).
+
 On the console, `mode=menu` (the default) shows the list with cover, release date, region, genres, developer, publisher and summary. Up and down move, left and right page, A or Start plays, and Back returns to the dashboard. Deploy the two DejaVu font files from `build/netlaunch` next to the XBE.
 
 ## Launch a game from the network

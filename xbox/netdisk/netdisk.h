@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 #define NETDISK_MAGIC 0x4B53444Eu
-#define NETDISK_ABI 4
+#define NETDISK_ABI 5
 #define NETDISK_DEVICE_NAME "\\Device\\NetDisk0"
 
 #define NLU2_MAGIC 0x32554C4Eu
@@ -53,6 +53,7 @@ typedef struct {
     uint16_t server_port;
     uint16_t client_port;
     uint32_t timeout_ms;
+    uint32_t game_timeout_ms;
     uint32_t device_on_every_boot;
 
     uint32_t volume;
@@ -65,6 +66,7 @@ typedef struct {
     int32_t (*uninstall)(void);
     int32_t (*fetch)(uint32_t volume, uint64_t offset, void *buffer, uint32_t length);
     int32_t (*select)(uint32_t volume);
+    void (*quiesce)(void);
     void (*log)(const char *text, uint32_t value);
 
     uint8_t client_mac[6];

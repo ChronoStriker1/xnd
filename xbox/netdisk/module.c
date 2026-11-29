@@ -165,6 +165,7 @@ static int32_t nd_install(void);
 static int32_t nd_uninstall(void);
 static int32_t nd_fetch(uint32_t volume, uint64_t offset, void *buffer, uint32_t length);
 static int32_t nd_select(uint32_t volume);
+static void nd_quiesce(void);
 void netdisk_boot_stub(void);
 static int32_t nd_read(uint64_t offset, void *buffer, uint32_t length);
 
@@ -173,13 +174,15 @@ __declspec(dllexport) netdisk_t netdisk = {
     .abi = NETDISK_ABI,
     .client_port = 37101,
     .server_port = 37100,
-    .timeout_ms = 30000,
+    .timeout_ms = 10000,
+    .game_timeout_ms = 60000,
     .install = nd_install,
     .boot_stub = netdisk_boot_stub,
     .read = nd_read,
     .uninstall = nd_uninstall,
     .fetch = nd_fetch,
     .select = nd_select,
+    .quiesce = nd_quiesce,
 };
 
 static descriptor_t g_rx_ring[RX_COUNT] __attribute__((aligned(16)));
@@ -221,6 +224,9 @@ static DRIVER_OBJECT g_driver = {
 
 static bool g_tracing;
 static uint32_t g_debug_budget;
+static uint32_t g_boot_reads;
+
+
 static void send_log(const char *text, uint32_t value);
 
 static void trace(const char *text, uint32_t value)
@@ -263,19 +269,9 @@ static bool mac_equal(const uint8_t *a, const uint8_t *b)
     return true;
 }
 
-static ULONGLONG g_clock_last;
-static ULONG g_clock_ms;
-static ULONG g_clock_remainder;
-
 static ULONG now_ms(void)
 {
-    ULONGLONG counter = KeQueryPerformanceCounter();
-    ULONG elapsed = (ULONG)((counter - g_clock_last) >> 10);
-    g_clock_last = counter;
-    g_clock_remainder += elapsed;
-    g_clock_ms += g_clock_remainder / 716;
-    g_clock_remainder %= 716;
-    return g_clock_ms;
+    return KeTickCount;
 }
 
 static void stall_us(ULONG us)
@@ -410,6 +406,7 @@ static uint8_t *tx_buffer(void)
     ULONG start = now_ms();
     while (g_tx_ring[i].flags & NV_TX_VALID) {
         if (now_ms() - start > 200) {
+            trace("tx: slot stuck, flags", i << 16 | g_tx_ring[i].flags);
             g_tx_ring[i].flags = 0;
             break;
         }
@@ -529,6 +526,7 @@ typedef struct {
     uint8_t *linear;
     PFILE_SEGMENT_ELEMENT segments;
     uint32_t segment_start;
+    uint32_t timeout_ms;
 } transfer_t;
 
 static bool store_page(uint8_t *destination, const uint8_t *data, uint32_t length)
@@ -694,9 +692,6 @@ static int32_t transfer_run(transfer_t *t, uint32_t op, uint64_t offset)
     ULONG start = now_ms();
     ULONG wait = 20;
     send_request(op, t->id, t->length, offset, t->volume);
-    if (g_debug_budget) {
-        trace("transfer: sent, clock", start);
-    }
     ULONG sent = start;
     for (;;) {
         poll_rx(t);
@@ -708,14 +703,13 @@ static int32_t transfer_run(transfer_t *t, uint32_t op, uint64_t offset)
         }
         ULONG now = now_ms();
         if (now - sent >= wait) {
-            if (now - start > netdisk.timeout_ms) {
+            if (t->timeout_ms && now - start > t->timeout_ms) {
                 return ND_STATUS_IO_TIMEOUT;
             }
             if (!nic_is_ours() && !ensure_nic()) {
                 return ND_STATUS_DEVICE_NOT_CONNECTED;
             }
-            trace("resend: rx frames so far", netdisk.stats.rx_frames);
-            trace("resend: rx ring head flags", g_rx_ring[g_rx_head].flags);
+            trace("resend: offset", (uint32_t)offset);
             REG(NvRegTxRxControl) = NVREG_TXRXCTL_GET;
             t->id = ++g_request_id;
             memset(t->received, 0, sizeof t->received);
@@ -728,7 +722,8 @@ static int32_t transfer_run(transfer_t *t, uint32_t op, uint64_t offset)
     }
 }
 
-static int32_t read_into(uint32_t volume, uint64_t offset, uint32_t length, uint8_t *linear, PFILE_SEGMENT_ELEMENT segments)
+static int32_t read_into(uint32_t volume, uint64_t offset, uint32_t length, uint8_t *linear, PFILE_SEGMENT_ELEMENT segments,
+                         uint32_t timeout_ms)
 {
     if (volume == netdisk.volume && (offset + length > netdisk.disk_size || offset + length < offset)) {
         return STATUS_INVALID_PARAMETER;
@@ -737,6 +732,7 @@ static int32_t read_into(uint32_t volume, uint64_t offset, uint32_t length, uint
     while (done < length) {
         transfer_t t = {0};
         t.volume = volume;
+        t.timeout_ms = timeout_ms;
         t.length = length - done < NLU2_MAX_READ ? length - done : NLU2_MAX_READ;
         t.linear = linear ? linear + done : NULL;
         t.segments = segments;
@@ -749,6 +745,7 @@ static int32_t read_into(uint32_t volume, uint64_t offset, uint32_t length, uint
         }
         done += t.length;
     }
+    __asm__ volatile("wbinvd" ::: "memory");
     netdisk.stats.reads++;
     netdisk.stats.read_bytes += length;
     return STATUS_SUCCESS;
@@ -774,7 +771,7 @@ static int32_t nd_read(uint64_t offset, void *buffer, uint32_t length)
     if (!lock()) {
         return ND_STATUS_INVALID_DEVICE_STATE;
     }
-    int32_t status = read_into(netdisk.volume, offset, length, buffer, NULL);
+    int32_t status = read_into(netdisk.volume, offset, length, buffer, NULL, netdisk.timeout_ms);
     unlock();
     return status;
 }
@@ -834,7 +831,7 @@ static NTSTATUS NTAPI nd_dispatch_read(PDEVICE_OBJECT device, PIRP irp)
     } else {
         linear = (uint8_t *)irp->UserBuffer + s->Parameters.Read.BufferOffset;
     }
-    bool verbose = netdisk.stats.reads < 64;
+    bool verbose = g_boot_reads++ < 64;
     if (verbose) {
         trace("read: flags", irp->Flags);
         trace("read: offset", (uint32_t)offset);
@@ -850,12 +847,19 @@ static NTSTATUS NTAPI nd_dispatch_read(PDEVICE_OBJECT device, PIRP irp)
         trace("read: rejected at irql", KeGetCurrentIrql());
         return complete(irp, ND_STATUS_INVALID_DEVICE_STATE, 0);
     }
-    int32_t status = read_into(netdisk.volume, offset, length, linear, segments);
+    PKTHREAD thread = KeGetCurrentThread();
+    KPRIORITY priority = KeSetPriorityThread(thread, HIGH_PRIORITY);
+    int32_t status = read_into(netdisk.volume, offset, length, linear, segments, netdisk.game_timeout_ms);
+    if (status == ND_STATUS_IO_TIMEOUT) {
+        status = ND_STATUS_IO_DEVICE_ERROR;
+    }
+    KeSetPriorityThread(thread, priority);
     if (verbose || !NT_SUCCESS(status)) {
         trace("read: status", (uint32_t)status);
     }
     unlock();
-    return complete(irp, status, NT_SUCCESS(status) ? length : 0);
+    NTSTATUS result = complete(irp, status, NT_SUCCESS(status) ? length : 0);
+    return result;
 }
 
 static NTSTATUS NTAPI nd_dispatch_query(PDEVICE_OBJECT device, PIRP irp)
@@ -937,6 +941,7 @@ void __cdecl netdisk_boot(void)
     }
     netdisk.stats.last_status = create_device();
     g_debug_budget = 40;
+    g_boot_reads = 0;
     trace("boot: device", (uint32_t)netdisk.stats.last_status);
     trace("boot: rx head flags", g_rx_ring[g_rx_head].flags);
     trace("boot: nic ours", nic_is_ours());
@@ -959,7 +964,7 @@ static int32_t nd_install(void)
     }
     uint8_t info[16];
     netdisk.disk_size = sizeof info;
-    transfer_t t = {.volume = netdisk.volume, .length = sizeof info, .linear = info};
+    transfer_t t = {.volume = netdisk.volume, .length = sizeof info, .linear = info, .timeout_ms = netdisk.timeout_ms};
     trace("install: info request", 0);
     status = transfer_run(&t, NLU2_OP_INFO, 0);
     trace("install: info status", (uint32_t)status);
@@ -995,7 +1000,7 @@ static int32_t nd_fetch(uint32_t volume, uint64_t offset, void *buffer, uint32_t
     if (!lock()) {
         return ND_STATUS_INVALID_DEVICE_STATE;
     }
-    int32_t status = read_into(volume, offset, length, buffer, NULL);
+    int32_t status = read_into(volume, offset, length, buffer, NULL, netdisk.timeout_ms);
     unlock();
     return status;
 }
@@ -1006,7 +1011,7 @@ static int32_t nd_select(uint32_t volume)
         return ND_STATUS_INVALID_DEVICE_STATE;
     }
     uint8_t info[16];
-    transfer_t t = {.volume = volume, .length = sizeof info, .linear = info};
+    transfer_t t = {.volume = volume, .length = sizeof info, .linear = info, .timeout_ms = netdisk.timeout_ms};
     int32_t status = transfer_run(&t, NLU2_OP_INFO, 0);
     if (NT_SUCCESS(status)) {
         netdisk.volume = volume;
@@ -1015,4 +1020,18 @@ static int32_t nd_select(uint32_t volume)
     }
     unlock();
     return status;
+}
+
+static void nd_quiesce(void)
+{
+    if (!lock()) {
+        return;
+    }
+    if (nic_is_ours()) {
+        nic_stop();
+        REG(NvRegTxRingPhysAddr) = 0;
+        REG(NvRegRxRingPhysAddr) = 0;
+        REG(NvRegIrqStatus) = REG(NvRegIrqStatus);
+    }
+    unlock();
 }

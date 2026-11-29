@@ -1,4 +1,4 @@
-"""Copy test files to the Xbox over FTP under /E/Netloader, read them back, and optionally launch an XBE.
+"""Copy files to the Xbox over FTP under /E/Netloader (or --root), read them back, and optionally launch an XBE.
 
 Credentials come from XBOX_FTP_USER and XBOX_FTP_PASSWORD.
 """
@@ -39,9 +39,9 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
-def put(ftp, local, relative):
+def put(ftp, local, relative, root=ROOT):
     """Upload under a temporary name, rename into place, and verify a full read-back."""
-    final = ROOT / relative
+    final = root / relative
     if final.suffix == "":
         raise ValueError("UnleashX turns extensionless uploads into directories; give the file an extension")
     ensure_dirs(ftp, final.parent)
@@ -66,9 +66,11 @@ def windows_path(final):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", required=True)
+    parser.add_argument("--root", type=PurePosixPath, default=ROOT, choices=[ROOT, PurePosixPath("/E/Applications/Netloader")],
+                        help="destination folder on the console")
     parser.add_argument("--launch", metavar="RELATIVE_XBE", help="after uploading, launch this XBE with SITE EXEC")
     parser.add_argument("files", nargs="*", metavar="LOCAL=RELATIVE",
-                        help="copy LOCAL to /E/Netloader/RELATIVE")
+                        help="copy LOCAL to ROOT/RELATIVE")
     args = parser.parse_args(argv)
     pairs = []
     for spec in args.files:
@@ -84,10 +86,10 @@ def main(argv=None):
         raise RuntimeError("unexpected FTP server identity")
     ftp.login(os.environ["XBOX_FTP_USER"], os.environ["XBOX_FTP_PASSWORD"])
     for local, relative in pairs:
-        final, digest, size = put(ftp, local, relative)
+        final, digest, size = put(ftp, local, relative, args.root)
         print(f"uploaded and read back {final} ({size} bytes, sha256 {digest})", flush=True)
     if args.launch:
-        print(ftp.sendcmd(f"SITE EXEC {windows_path(ROOT / args.launch)}"), flush=True)
+        print(ftp.sendcmd(f"SITE EXEC {windows_path(args.root / args.launch)}"), flush=True)
     else:
         ftp.quit()
     return 0
