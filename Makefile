@@ -13,5 +13,5 @@ test:
 xbe:
 	$(MAKE) -C xbox/netdisk $(CURDIR)/build/netdisk/netdisk_blob.h
 	touch xbox/netlaunch/main.c
-	$(MAKE) -C xbox/netlaunch
+	$(MAKE) -C xbox/netlaunch all_local
 	$(MAKE) -C xbox/attach

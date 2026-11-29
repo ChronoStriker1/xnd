@@ -22,19 +22,32 @@ make check
 
 This runs the server tests, then verifies each research file against its recorded SHA-256 hash. The snapshot check covers local integrity only. It does not authenticate upstream code.
 
+## Pick a game from the network
+
+Put XISO or Redump images (or links to them) in one folder and serve it:
+
+```sh
+python3 host/nlserve.py --library ~/xbox-games --igdb-credentials ~/.config/xbox-netloader/igdb \
+  --trace --log local/runs/server.jsonl
+```
+
+The server reads each image's `default.xbe` certificate for its title ID, turns that into a serial such as `AT-001`, and looks the game up in [xemu's xdb](https://github.com/xemu-project/xdb) (name, region, cover), [GameDB-XBOX](https://github.com/niemasd/GameDB-XBOX) (release date) and, with credentials, [IGDB](https://api-docs.igdb.com/) (genres, developer, publisher, summary, box art). Downloads are cached under `~/.cache/xbox-netloader/metadata`; `--offline` uses only the cache. The IGDB credentials file holds a Twitch client ID and secret on separate lines and must stay out of the repository. Covers are scaled with `ffmpeg` when it is installed.
+
+On the console, `mode=menu` (the default) shows the list with cover, release date, region, genres, developer, publisher and summary. Up and down move, left and right page, A or Start plays, and Back returns to the dashboard. Deploy the two DejaVu font files from `build/netlaunch` next to the XBE.
+
 ## Launch a game from the network
 
 ```sh
 python3 host/nlserve.py --image game.iso --trace --log local/runs/server.jsonl
 make xbe
-printf 'ip=<console ip>\r\nserver=<server ip>\r\nmode=launch\r\n' > local/netlaunch.txt
+printf 'ip=<console ip>\r\nserver=<server ip>\r\nmode=menu\r\n' > local/netlaunch.txt
 XBOX_FTP_USER=... XBOX_FTP_PASSWORD=... python3 host/xbox_deploy.py --host <console ip> \
   build/netlaunch/default.xbe=netlaunch/default.xbe local/netlaunch.txt=netlaunch/netlaunch.txt \
   --launch netlaunch/default.xbe
 python3 host/trace_view.py local/runs/server.jsonl
 ```
 
-The launcher refuses to install unless it finds kernel 5838 and NKPatcher's virtual DVD hook. `mode=test` with `relaunch-verify` runs the pattern self-test (serve `--pattern 134217728`) instead of launching. The module sends its traces to the server log.
+The launcher refuses to install unless it finds kernel 5838 and NKPatcher's virtual DVD hook. `mode=launch` with `volume=<n>` skips the menu. `mode=test` with `relaunch-verify` runs the pattern self-test (serve `--pattern 134217728`) instead of launching. The module sends its traces to the server log.
 
 ## Run the network probe
 

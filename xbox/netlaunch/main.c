@@ -9,6 +9,7 @@
 
 #include "../netdisk/netdisk.h"
 #include "../netprobe/nlr1.h"
+#include "menu.h"
 #include "netdisk_blob.h"
 
 #define KERNEL_BASE 0x80010000u
@@ -22,13 +23,14 @@ typedef struct {
     uint32_t mode;
 } launch_data_t;
 
-enum { MODE_TEST = 1, MODE_VERIFY = 2, MODE_LAUNCH = 3 };
+enum { MODE_TEST = 1, MODE_VERIFY = 2, MODE_LAUNCH = 3, MODE_MENU = 4 };
 
 static char g_server[32];
 static char g_ip[32];
 static char g_netmask[32] = "255.255.255.0";
 static int g_port = 37100;
-static int g_mode = MODE_TEST;
+static int g_mode = MODE_MENU;
+static uint32_t g_volume;
 static bool g_relaunch_verify;
 
 static FILE *g_log;
@@ -88,6 +90,10 @@ static void read_config(void)
             g_mode = MODE_TEST;
         } else if (strcmp(line, "mode=launch") == 0) {
             g_mode = MODE_LAUNCH;
+        } else if (strcmp(line, "mode=menu") == 0) {
+            g_mode = MODE_MENU;
+        } else if (strncmp(line, "volume=", 7) == 0) {
+            g_volume = (uint32_t)strtoul(line + 7, NULL, 0);
         } else if (strcmp(line, "relaunch-verify") == 0) {
             g_relaunch_verify = true;
         }
@@ -242,6 +248,7 @@ static netdisk_t *install(void)
     if (!configure_network(m)) {
         return NULL;
     }
+    m->volume = g_mode == MODE_MENU ? NETDISK_CATALOG_VOLUME : g_volume;
     m->log = module_log;
     int32_t status = m->install();
     m->log = NULL;
@@ -459,6 +466,24 @@ int main(void)
             relaunch_self(MODE_VERIFY);
         }
         finish(60);
+    }
+    if (g_mode == MODE_MENU) {
+        char error[160];
+        uint32_t volume;
+        menu_choice_t choice = run_menu(m, g_server, &volume, error, sizeof error);
+        if (choice == MENU_DASHBOARD) {
+            HalReturnToFirmware(HalQuickRebootRoutine);
+        }
+        if (choice == MENU_FAILED) {
+            say("%s\n", error);
+            finish(30);
+        }
+        int32_t status = m->select(volume);
+        if (!NT_SUCCESS(status)) {
+            say("selecting volume %u failed: %08x\n", volume, status);
+            finish(30);
+        }
+        say("volume %u, %llu bytes\n", volume, m->disk_size);
     }
     if (!attach_netdisk()) {
         say("RESULT FAIL\n");

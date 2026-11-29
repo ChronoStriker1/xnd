@@ -4,16 +4,19 @@
 #include <stdint.h>
 
 #define NETDISK_MAGIC 0x4B53444Eu
-#define NETDISK_ABI 2
+#define NETDISK_ABI 3
 #define NETDISK_DEVICE_NAME "\\Device\\NetDisk0"
 
-#define NLU1_MAGIC 0x31554C4Eu
-#define NLU1_OP_INFO 1u
-#define NLU1_OP_READ 2u
-#define NLU1_OP_LOG 3u
-#define NLU1_MAX_READ 32768u
-#define NLU1_CHUNK 1024u
-_Static_assert(NLU1_MAX_READ / NLU1_CHUNK <= 64, "one bitmap word");
+#define NLU2_MAGIC 0x32554C4Eu
+#define NLU2_OP_INFO 1u
+#define NLU2_OP_READ 2u
+#define NLU2_OP_LOG 3u
+#define NLU2_MAX_READ 32768u
+#define NLU2_CHUNK 1024u
+#define NLU2_REQUEST_SIZE 28u
+#define NETDISK_CATALOG_VOLUME 0xFFFFFFFFu
+#define NETDISK_COVER_VOLUME 0x80000000u
+_Static_assert(NLU2_MAX_READ / NLU2_CHUNK <= 64, "one bitmap word");
 
 typedef struct {
     uint32_t boots;
@@ -51,6 +54,7 @@ typedef struct {
     uint32_t timeout_ms;
     uint32_t device_on_every_boot;
 
+    uint32_t volume;
     uint64_t disk_size;
     uint32_t disk_crc32;
 
@@ -58,6 +62,8 @@ typedef struct {
     void (*boot_stub)(void);
     int32_t (*read)(uint64_t offset, void *buffer, uint32_t length);
     int32_t (*uninstall)(void);
+    int32_t (*fetch)(uint32_t volume, uint64_t offset, void *buffer, uint32_t length);
+    int32_t (*select)(uint32_t volume);
     void (*log)(const char *text, uint32_t value);
 
     uint8_t client_mac[6];

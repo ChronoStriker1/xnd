@@ -1,4 +1,4 @@
-"""Serve one read-only image over the NLR1 (TCP) and NLU1 (UDP) range protocols (docs/protocol.md)."""
+"""Serve read-only Xbox disc images over the NLR1 (TCP) and NLU2 (UDP) range protocols (docs/protocol.md)."""
 
 import argparse
 from functools import lru_cache
@@ -14,7 +14,10 @@ import time
 import zlib
 
 MAGIC = b"NLR1"
-UDP_MAGIC = b"NLU1"
+UDP_MAGIC = b"NLU2"
+UDP_REQUEST = struct.Struct("<4sIIIQI")
+CATALOG_VOLUME = 0xFFFFFFFF
+COVER_VOLUME = 0x80000000
 UDP_HEADER = struct.Struct("<4sIiII")
 UDP_MAX_READ = 32768
 UDP_CHUNK = 1024
@@ -61,20 +64,46 @@ class PatternImage:
 class FileImage:
     kind = KIND_FILE
 
-    def __init__(self, path):
+    def __init__(self, path, offset=0, size=None, checksum=True):
         self.path = path
-        self.size = path.stat().st_size
+        self.offset = offset
+        self.size = path.stat().st_size - offset if size is None else size
         self.crc32 = 0
-        with path.open("rb") as handle:
-            while chunk := handle.read(1 << 20):
-                self.crc32 = zlib.crc32(chunk, self.crc32)
+        if checksum:
+            for at in range(0, self.size, 1 << 20):
+                self.crc32 = zlib.crc32(self.read(at, min(1 << 20, self.size - at)), self.crc32)
 
     def read(self, offset, length):
         with self.path.open("rb") as handle:
-            data = os.pread(handle.fileno(), length, offset)
+            data = os.pread(handle.fileno(), length, self.offset + offset)
         if len(data) != length:
             raise OSError(f"short read: {len(data)} of {length} bytes")
         return data
+
+
+class BytesImage:
+    kind = KIND_FILE
+
+    def __init__(self, data):
+        self.data = data
+        self.size = len(data)
+        self.crc32 = zlib.crc32(data)
+
+    def read(self, offset, length):
+        return self.data[offset:offset + length]
+
+
+def single_volume(image):
+    return {0: image}
+
+
+def library_volumes(games, catalog_bytes):
+    volumes = {CATALOG_VOLUME: BytesImage(catalog_bytes)}
+    for index, game in enumerate(games):
+        volumes[index] = FileImage(game.path, game.offset, game.size, checksum=False)
+        if game.cover:
+            volumes[COVER_VOLUME | index] = BytesImage(game.cover)
+    return volumes
 
 
 def handle_request(image, op, length, offset, payload):
@@ -147,13 +176,16 @@ class Handler(socketserver.BaseRequestHandler):
             server.log({"event": "disconnect", "peer": peer, **stats})
 
 
-def udp_replies(image, data):
-    """Return the datagrams answering one NLU1 request, or None to ignore it."""
-    if len(data) != REQUEST.size:
+def udp_replies(volumes, data):
+    """Return the datagrams answering one NLU2 request, or None to ignore it."""
+    if len(data) != UDP_REQUEST.size:
         return None
-    magic, op, request_id, length, offset = REQUEST.unpack(data)
+    magic, op, request_id, length, offset, volume = UDP_REQUEST.unpack(data)
     if magic != UDP_MAGIC:
         return None
+    image = volumes.get(volume)
+    if image is None:
+        return [UDP_HEADER.pack(UDP_MAGIC, request_id, BAD_REQUEST, 0, length)]
     if op == OP_INFO:
         body = INFO_PAYLOAD.pack(image.size, image.kind, image.crc32)
         return [UDP_HEADER.pack(UDP_MAGIC, request_id, OK, 0, len(body)) + body]
@@ -169,27 +201,27 @@ def udp_replies(image, data):
             for at in range(0, length, UDP_CHUNK)]
 
 
-def serve_udp(sock, image, log, trace):
+def serve_udp(sock, volumes, log, trace):
     while True:
         data, peer = sock.recvfrom(2048)
-        if len(data) > REQUEST.size and data[:4] == UDP_MAGIC and REQUEST.unpack_from(data)[1] == OP_LOG:
-            value = REQUEST.unpack_from(data)[2]
-            log({"event": "xbox-trace", "peer": peer[0], "text": data[REQUEST.size:].decode("utf-8", "replace"),
-                 "value": f"{value:08x}"})
+        if len(data) > UDP_REQUEST.size and data[:4] == UDP_MAGIC and UDP_REQUEST.unpack_from(data)[1] == OP_LOG:
+            value = UDP_REQUEST.unpack_from(data)[2]
+            log({"event": "xbox-trace", "peer": peer[0],
+                 "text": data[UDP_REQUEST.size:].decode("utf-8", "replace"), "value": f"{value:08x}"})
             continue
-        replies = udp_replies(image, data)
+        replies = udp_replies(volumes, data)
         if replies is None:
             log({"event": "udp-ignored", "peer": peer[0], "bytes": len(data)})
             continue
         for reply in replies:
             sock.sendto(reply, peer)
-        _, op, request_id, length, offset = REQUEST.unpack(data)
+        _, op, request_id, length, offset, volume = UDP_REQUEST.unpack(data)
         status = UDP_HEADER.unpack_from(replies[0])[2]
         if status != OK:
-            log({"event": "udp-error", "peer": peer[0], "op": op, "id": request_id,
+            log({"event": "udp-error", "peer": peer[0], "op": op, "id": request_id, "volume": volume,
                  "offset": offset, "length": length, "status": status})
         elif trace:
-            log({"event": "udp-request", "peer": peer[0], "op": op, "id": request_id,
+            log({"event": "udp-request", "peer": peer[0], "op": op, "id": request_id, "volume": volume,
                  "offset": offset, "length": length})
 
 
@@ -214,25 +246,49 @@ class Server(socketserver.ThreadingTCPServer):
                 self.log_file.flush()
 
 
+def igdb_credentials(path):
+    if path and path.exists():
+        lines = path.read_text().split()
+        if len(lines) >= 2:
+            return lines[0], lines[1]
+    client_id, secret = os.environ.get("IGDB_CLIENT_ID"), os.environ.get("IGDB_CLIENT_SECRET")
+    return (client_id, secret) if client_id and secret else None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--image", type=Path, help="serve this file read-only")
-    source.add_argument("--pattern", type=int, metavar="BYTES", help="serve the test pattern")
+    source.add_argument("--image", type=Path, help="serve this file read-only as volume 0")
+    source.add_argument("--pattern", type=int, metavar="BYTES", help="serve the test pattern as volume 0")
+    source.add_argument("--library", type=Path, help="serve every XISO in this folder, with a game catalog")
     parser.add_argument("--bind", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=37100)
     parser.add_argument("--log", type=Path, help="also append JSON lines to this file")
     parser.add_argument("--trace", action="store_true", help="log every successful request")
+    parser.add_argument("--metadata-cache", type=Path, help="game information cache (default: XDG cache)")
+    parser.add_argument("--igdb-credentials", type=Path,
+                        help="file with an IGDB (Twitch) client ID and secret on separate lines")
+    parser.add_argument("--offline", action="store_true", help="use only cached game information")
     args = parser.parse_args(argv)
 
-    image = FileImage(args.image) if args.image else PatternImage(args.pattern)
-    with Server((args.bind, args.port), image, args.log, args.trace) as server:
+    with Server((args.bind, args.port), None, args.log, args.trace) as server:
+        if args.library:
+            import library
+            metadata = library.Metadata(args.metadata_cache or library.default_cache_dir(),
+                                        igdb_credentials(args.igdb_credentials), args.offline)
+            games = library.scan(args.library, metadata, server.log)
+            volumes = library_volumes(games, library.catalog(games))
+            server.image = volumes.get(0) or BytesImage(b"")
+            summary = {"games": len(games)}
+        else:
+            server.image = FileImage(args.image) if args.image else PatternImage(args.pattern)
+            volumes = single_volume(server.image)
+            summary = {"size": server.image.size, "kind": server.image.kind, "crc32": f"{server.image.crc32:08x}"}
         udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         udp.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)
         udp.bind((args.bind, args.port))
-        threading.Thread(target=serve_udp, args=(udp, image, server.log, args.trace), daemon=True).start()
-        server.log({"event": "listening", "port": server.server_address[1], "size": image.size,
-                    "kind": image.kind, "crc32": f"{image.crc32:08x}"})
+        threading.Thread(target=serve_udp, args=(udp, volumes, server.log, args.trace), daemon=True).start()
+        server.log({"event": "listening", "port": server.server_address[1], **summary})
         try:
             server.serve_forever()
         except KeyboardInterrupt:

@@ -1,0 +1,296 @@
+"""Index a folder of Xbox disc images and attach game information to each one."""
+
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import time
+import urllib.parse
+import urllib.request
+
+SECTOR = 2048
+XDVDFS_MAGIC = b"MICROSOFT*XBOX*MEDIA"
+REDUMP_GAME_PARTITION = 0x18300000
+IMAGE_SUFFIXES = {".iso", ".xiso"}
+COVER_WIDTH, COVER_HEIGHT = 192, 272
+XDB_RAW = "https://raw.githubusercontent.com/xemu-project/xdb/main/titles"
+GAMEDB_URL = "https://github.com/niemasd/GameDB-XBOX/releases/latest/download/XBOX.data.json"
+IGDB_TOKEN_URL = "https://id.twitch.tv/oauth2/token"
+IGDB_GAMES_URL = "https://api.igdb.com/v4/games"
+IGDB_XBOX_PLATFORM = 11
+USER_AGENT = "xbox-netloader"
+
+REGION_NAMES = {1: "North America", 2: "Japan", 4: "Rest of world"}
+
+
+@dataclass
+class GameInfo:
+    title: str = ""
+    region: str = ""
+    release_date: str = ""
+    developer: str = ""
+    publisher: str = ""
+    genre: str = ""
+    summary: str = ""
+    sources: list = field(default_factory=list)
+
+
+@dataclass
+class Game:
+    path: Path
+    offset: int
+    size: int
+    title_id: int
+    xbe_title: str
+    xbe_regions: int
+    info: GameInfo
+    cover: bytes = b""
+
+    @property
+    def serial(self):
+        return serial_for(self.title_id)
+
+
+def serial_for(title_id):
+    letters = bytes([title_id >> 24 & 0xFF, title_id >> 16 & 0xFF])
+    if not all(0x41 <= c <= 0x5A for c in letters):
+        return f"{title_id:08X}"
+    return f"{letters.decode()}-{title_id & 0xFFFF:03d}"
+
+
+def game_partition(handle):
+    for offset in (0, REDUMP_GAME_PARTITION):
+        handle.seek(offset + 32 * SECTOR)
+        if handle.read(len(XDVDFS_MAGIC)) == XDVDFS_MAGIC:
+            return offset
+    return None
+
+
+def find_root_file(handle, offset, name):
+    handle.seek(offset + 32 * SECTOR + 0x14)
+    root_sector, root_size = struct.unpack("<II", handle.read(8))
+    handle.seek(offset + root_sector * SECTOR)
+    table = handle.read(root_size)
+    pending = [0]
+    while pending:
+        node = pending.pop()
+        if node * 4 + 14 > len(table):
+            continue
+        left, right, sector, size, _, length = struct.unpack_from("<HHIIBB", table, node * 4)
+        if left == 0xFFFF:
+            continue
+        if table[node * 4 + 14:node * 4 + 14 + length].decode("latin-1").lower() == name:
+            return sector, size
+        pending += [child for child in (left, right) if child]
+    return None
+
+
+def read_certificate(xbe):
+    if xbe[:4] != b"XBEH":
+        raise ValueError("default.xbe has no XBE header")
+    base, = struct.unpack_from("<I", xbe, 0x104)
+    cert, = struct.unpack_from("<I", xbe, 0x118)
+    cert -= base
+    title_id, = struct.unpack_from("<I", xbe, cert + 8)
+    name = xbe[cert + 0xC:cert + 0xC + 80].decode("utf-16-le").split("\0")[0]
+    regions, = struct.unpack_from("<I", xbe, cert + 0xA0)
+    return title_id, name, regions
+
+
+def probe_image(path):
+    """Return (partition offset, partition size, title id, XBE title, region mask) or None."""
+    with path.open("rb") as handle:
+        offset = game_partition(handle)
+        if offset is None:
+            return None
+        entry = find_root_file(handle, offset, "default.xbe")
+        if entry is None:
+            return None
+        sector, size = entry
+        handle.seek(offset + sector * SECTOR)
+        title_id, name, regions = read_certificate(handle.read(min(size, 1 << 20)))
+    return offset, path.stat().st_size - offset, title_id, name, regions
+
+
+class Metadata:
+    """Looks up game information by title ID, caching every download under cache_dir."""
+
+    def __init__(self, cache_dir, igdb_credentials=None, offline=False):
+        self.cache = Path(cache_dir)
+        self.cache.mkdir(parents=True, exist_ok=True)
+        self.igdb_credentials = igdb_credentials
+        self.offline = offline
+        self._gamedb = None
+        self._igdb_token = None
+
+    def fetch(self, url, target, data=None, headers=None):
+        if target.exists():
+            return target.read_bytes()
+        if self.offline:
+            return None
+        request = urllib.request.Request(url, data=data, headers={"User-Agent": USER_AGENT, **(headers or {})})
+        try:
+            with urllib.request.urlopen(request, timeout=20) as response:
+                body = response.read()
+        except (OSError, ValueError):
+            return None
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(body)
+        return body
+
+    def gamedb(self):
+        if self._gamedb is None:
+            body = self.fetch(GAMEDB_URL, self.cache / "gamedb-xbox.json")
+            self._gamedb = json.loads(body) if body else {}
+        return self._gamedb
+
+    def xdb_path(self, serial):
+        letters, _, number = serial.partition("-")
+        return f"{letters}/{number}"
+
+    def igdb_token(self):
+        if self._igdb_token is None:
+            client_id, secret = self.igdb_credentials
+            query = urllib.parse.urlencode(
+                {"client_id": client_id, "client_secret": secret, "grant_type": "client_credentials"})
+            request = urllib.request.Request(f"{IGDB_TOKEN_URL}?{query}", data=b"", method="POST",
+                                             headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(request, timeout=20) as response:
+                self._igdb_token = json.load(response)["access_token"]
+        return self._igdb_token
+
+    def igdb(self, serial, name):
+        target = self.cache / serial / "igdb.json"
+        if not target.exists() and (not self.igdb_credentials or self.offline):
+            return None
+        escaped = name.replace("\\", "").replace('"', "")
+        query = (f'search "{escaped}"; where platforms = ({IGDB_XBOX_PLATFORM}); limit 1; '
+                 "fields name,summary,first_release_date,genres.name,cover.image_id,"
+                 "involved_companies.company.name,involved_companies.developer,involved_companies.publisher;")
+        try:
+            headers = {} if target.exists() else {
+                "Client-ID": self.igdb_credentials[0], "Authorization": f"Bearer {self.igdb_token()}"}
+        except (OSError, ValueError, KeyError):
+            return None
+        body = self.fetch(IGDB_GAMES_URL, target, data=query.encode(), headers=headers)
+        results = json.loads(body) if body else []
+        return results[0] if results else None
+
+    def lookup(self, title_id, xbe_title, xbe_regions):
+        serial = serial_for(title_id)
+        folder = self.cache / serial
+        info = GameInfo(title=xbe_title, region=region_text(xbe_regions))
+        cover = None
+
+        xdb_body = self.fetch(f"{XDB_RAW}/{self.xdb_path(serial)}/info.json", folder / "xdb.json")
+        if xdb_body:
+            xdb = json.loads(xdb_body)
+            info.title = xdb.get("name") or info.title
+            releases = xdb.get("releases") or []
+            if releases and releases[0].get("region"):
+                info.region = releases[0]["region"]
+            info.sources.append("xdb")
+            cover = self.fetch(f"{XDB_RAW}/{self.xdb_path(serial)}/cover_front_thumbnail.jpg", folder / "xdb-cover.jpg")
+
+        record = self.gamedb().get(serial)
+        if record:
+            info.release_date = record.get("release_date", "")
+            info.region = info.region or record.get("region", "")
+            info.title = info.title or record.get("title", "")
+            info.sources.append("gamedb")
+
+        igdb = self.igdb(serial, info.title)
+        if igdb:
+            info.summary = igdb.get("summary", "")
+            info.genre = ", ".join(g["name"] for g in igdb.get("genres", []))
+            for company in igdb.get("involved_companies", []):
+                if company.get("developer") and not info.developer:
+                    info.developer = company["company"]["name"]
+                if company.get("publisher") and not info.publisher:
+                    info.publisher = company["company"]["name"]
+            if igdb.get("first_release_date") and not info.release_date:
+                info.release_date = time.strftime("%Y-%m-%d", time.gmtime(igdb["first_release_date"]))
+            if igdb.get("cover", {}).get("image_id"):
+                image_id = igdb["cover"]["image_id"]
+                cover = self.fetch(f"https://images.igdb.com/igdb/image/upload/t_cover_big/{image_id}.jpg",
+                                   folder / "igdb-cover.jpg") or cover
+            info.sources.append("igdb")
+
+        return info, cover
+
+
+def region_text(mask):
+    names = [name for bit, name in REGION_NAMES.items() if mask & bit]
+    return ", ".join(names)
+
+
+def cover_pixels(image_bytes):
+    """Scale and pad a cover image to COVER_WIDTH x COVER_HEIGHT BGRA, or b'' without ffmpeg."""
+    if not image_bytes or not shutil.which("ffmpeg"):
+        return b""
+    scale = (f"scale={COVER_WIDTH}:{COVER_HEIGHT}:force_original_aspect_ratio=decrease,"
+             f"pad={COVER_WIDTH}:{COVER_HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=black")
+    result = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", "pipe:0", "-vf", scale, "-frames:v", "1",
+                             "-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1"],
+                            input=image_bytes, capture_output=True, timeout=30)
+    expected = COVER_WIDTH * COVER_HEIGHT * 4
+    return result.stdout if result.returncode == 0 and len(result.stdout) == expected else b""
+
+
+def scan(folder, metadata, log=print):
+    games = []
+    seen = set()
+    for path in sorted(Path(folder).iterdir(), key=lambda p: p.name.lower()):
+        if path.suffix.lower() not in IMAGE_SUFFIXES or not path.is_file() or path.resolve() in seen:
+            continue
+        seen.add(path.resolve())
+        try:
+            probed = probe_image(path)
+        except (OSError, ValueError, struct.error, UnicodeDecodeError) as error:
+            log({"event": "image-skipped", "file": path.name, "error": str(error)})
+            continue
+        if probed is None:
+            log({"event": "image-skipped", "file": path.name, "error": "no XDVDFS game partition"})
+            continue
+        offset, size, title_id, xbe_title, regions = probed
+        info, cover = metadata.lookup(title_id, xbe_title, regions)
+        game = Game(path, offset, size, title_id, xbe_title, regions, info, cover_pixels(cover))
+        games.append(game)
+        log({"event": "image-indexed", "file": path.name, "serial": game.serial, "title": info.title,
+             "sources": info.sources, "cover": bool(game.cover)})
+    return games
+
+
+CATALOG_MAGIC = b"NLC1"
+CATALOG_HEADER = struct.Struct("<4sIIHH")
+RECORD = struct.Struct("<IIQII16s128s48s16s64s64s64s96s1024s")
+
+
+def text(value, size):
+    data = value.encode("utf-8")[:size - 1]
+    while data:
+        try:
+            data.decode("utf-8")
+            break
+        except UnicodeDecodeError:
+            data = data[:-1]
+    return data
+
+
+def catalog(games):
+    parts = [CATALOG_HEADER.pack(CATALOG_MAGIC, len(games), RECORD.size, COVER_WIDTH, COVER_HEIGHT)]
+    for index, game in enumerate(games):
+        info = game.info
+        parts.append(RECORD.pack(
+            index, game.title_id, game.size, game.xbe_regions, len(game.cover),
+            text(game.serial, 16), text(info.title, 128), text(info.region, 48), text(info.release_date, 16),
+            text(info.developer, 64), text(info.publisher, 64), text(info.genre, 64),
+            text(game.path.name, 96), text(info.summary, 1024)))
+    return b"".join(parts)
+
+
+def default_cache_dir():
+    return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "xbox-netloader" / "metadata"

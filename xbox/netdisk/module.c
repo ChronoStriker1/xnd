@@ -163,6 +163,8 @@ void *memset(void *dst, int value, size_t n)
 
 static int32_t nd_install(void);
 static int32_t nd_uninstall(void);
+static int32_t nd_fetch(uint32_t volume, uint64_t offset, void *buffer, uint32_t length);
+static int32_t nd_select(uint32_t volume);
 void netdisk_boot_stub(void);
 static int32_t nd_read(uint64_t offset, void *buffer, uint32_t length);
 
@@ -176,6 +178,8 @@ __declspec(dllexport) netdisk_t netdisk = {
     .boot_stub = netdisk_boot_stub,
     .read = nd_read,
     .uninstall = nd_uninstall,
+    .fetch = nd_fetch,
+    .select = nd_select,
 };
 
 static descriptor_t g_rx_ring[RX_COUNT] __attribute__((aligned(16)));
@@ -463,12 +467,13 @@ static uint16_t ip_checksum(const uint8_t *p, uint32_t length)
     return (uint16_t)~sum;
 }
 
-static void send_udp(uint32_t op, uint32_t id, uint32_t length, uint64_t offset, const uint8_t *extra, uint32_t extra_length)
+static void send_udp(uint32_t op, uint32_t id, uint32_t length, uint64_t offset, uint32_t volume,
+                     const uint8_t *extra, uint32_t extra_length)
 {
     uint8_t *f = tx_buffer();
     eth_header(f, netdisk.server_mac, 0x0800);
     uint8_t *ip = f + 14;
-    uint16_t total = (uint16_t)(20 + 8 + 24 + extra_length);
+    uint16_t total = (uint16_t)(20 + 8 + NLU2_REQUEST_SIZE + extra_length);
     ip[0] = 0x45, ip[1] = 0, ip[2] = (uint8_t)(total >> 8), ip[3] = (uint8_t)total;
     ip[4] = (uint8_t)(id >> 8), ip[5] = (uint8_t)id, ip[6] = 0x40, ip[7] = 0;
     ip[8] = 64, ip[9] = 17, ip[10] = 0, ip[11] = 0;
@@ -479,22 +484,23 @@ static void send_udp(uint32_t op, uint32_t id, uint32_t length, uint64_t offset,
     uint8_t *udp = ip + 20;
     *(uint16_t *)udp = be16(netdisk.client_port);
     *(uint16_t *)(udp + 2) = be16(netdisk.server_port);
-    *(uint16_t *)(udp + 4) = be16((uint16_t)(8 + 24 + extra_length));
+    *(uint16_t *)(udp + 4) = be16((uint16_t)(8 + NLU2_REQUEST_SIZE + extra_length));
     *(uint16_t *)(udp + 6) = 0;
     uint8_t *m = udp + 8;
-    put_le32(m, NLU1_MAGIC);
+    put_le32(m, NLU2_MAGIC);
     put_le32(m + 4, op);
     put_le32(m + 8, id);
     put_le32(m + 12, length);
     put_le32(m + 16, (uint32_t)offset);
     put_le32(m + 20, (uint32_t)(offset >> 32));
-    memcpy(m + 24, extra, extra_length);
+    put_le32(m + 24, volume);
+    memcpy(m + NLU2_REQUEST_SIZE, extra, extra_length);
     tx_send(14 + total);
 }
 
-static void send_request(uint32_t op, uint32_t id, uint32_t length, uint64_t offset)
+static void send_request(uint32_t op, uint32_t id, uint32_t length, uint64_t offset, uint32_t volume)
 {
-    send_udp(op, id, length, offset, NULL, 0);
+    send_udp(op, id, length, offset, volume, NULL, 0);
     netdisk.stats.requests++;
 }
 
@@ -509,13 +515,14 @@ static void send_log(const char *text, uint32_t value)
     while (text[length] && length < 200) {
         length++;
     }
-    send_udp(NLU1_OP_LOG, value, length, 0, (const uint8_t *)text, length);
+    send_udp(NLU2_OP_LOG, value, length, 0, 0, (const uint8_t *)text, length);
 }
 
 typedef struct {
     uint32_t id;
+    uint32_t volume;
     uint32_t length;
-    uint64_t received[(NLU1_MAX_READ / NLU1_CHUNK + 63) / 64];
+    uint64_t received[(NLU2_MAX_READ / NLU2_CHUNK + 63) / 64];
     uint32_t received_bytes;
     int32_t status;
     bool status_set;
@@ -591,7 +598,7 @@ static void handle_udp(const uint8_t *ip, uint32_t length, transfer_t *t)
     }
     const uint8_t *m = udp + 8;
     uint32_t payload = total - header - 8 - 20;
-    if (!t || get_le32(m) != NLU1_MAGIC || get_le32(m + 4) != t->id) {
+    if (!t || get_le32(m) != NLU2_MAGIC || get_le32(m + 4) != t->id) {
         return;
     }
     int32_t status = (int32_t)get_le32(m + 8);
@@ -601,11 +608,11 @@ static void handle_udp(const uint8_t *ip, uint32_t length, transfer_t *t)
         t->status_set = true;
         return;
     }
-    if (get_le32(m + 16) != t->length || at % NLU1_CHUNK || at >= t->length || payload > NLU1_CHUNK ||
-        payload != (t->length - at < NLU1_CHUNK ? t->length - at : NLU1_CHUNK)) {
+    if (get_le32(m + 16) != t->length || at % NLU2_CHUNK || at >= t->length || payload > NLU2_CHUNK ||
+        payload != (t->length - at < NLU2_CHUNK ? t->length - at : NLU2_CHUNK)) {
         return;
     }
-    uint32_t chunk = at / NLU1_CHUNK;
+    uint32_t chunk = at / NLU2_CHUNK;
     uint64_t bit = 1ull << (chunk % 64);
     if (t->received[chunk / 64] & bit) {
         return;
@@ -686,7 +693,7 @@ static int32_t transfer_run(transfer_t *t, uint32_t op, uint64_t offset)
     t->id = ++g_request_id;
     ULONG start = now_ms();
     ULONG wait = 20;
-    send_request(op, t->id, t->length, offset);
+    send_request(op, t->id, t->length, offset, t->volume);
     if (g_debug_budget) {
         trace("transfer: sent, clock", start);
     }
@@ -713,7 +720,7 @@ static int32_t transfer_run(transfer_t *t, uint32_t op, uint64_t offset)
             t->id = ++g_request_id;
             memset(t->received, 0, sizeof t->received);
             t->received_bytes = 0;
-            send_request(op, t->id, t->length, offset);
+            send_request(op, t->id, t->length, offset, t->volume);
             netdisk.stats.resends++;
             wait = wait < 500 ? wait * 2 : 500;
             sent = now_ms();
@@ -721,19 +728,20 @@ static int32_t transfer_run(transfer_t *t, uint32_t op, uint64_t offset)
     }
 }
 
-static int32_t read_into(uint64_t offset, uint32_t length, uint8_t *linear, PFILE_SEGMENT_ELEMENT segments)
+static int32_t read_into(uint32_t volume, uint64_t offset, uint32_t length, uint8_t *linear, PFILE_SEGMENT_ELEMENT segments)
 {
-    if (offset + length > netdisk.disk_size || offset + length < offset) {
+    if (volume == netdisk.volume && (offset + length > netdisk.disk_size || offset + length < offset)) {
         return STATUS_INVALID_PARAMETER;
     }
     uint32_t done = 0;
     while (done < length) {
         transfer_t t = {0};
-        t.length = length - done < NLU1_MAX_READ ? length - done : NLU1_MAX_READ;
+        t.volume = volume;
+        t.length = length - done < NLU2_MAX_READ ? length - done : NLU2_MAX_READ;
         t.linear = linear ? linear + done : NULL;
         t.segments = segments;
         t.segment_start = done;
-        int32_t status = transfer_run(&t, NLU1_OP_READ, offset + done);
+        int32_t status = transfer_run(&t, NLU2_OP_READ, offset + done);
         if (!NT_SUCCESS(status)) {
             netdisk.stats.failed_reads++;
             netdisk.stats.last_status = status;
@@ -766,7 +774,7 @@ static int32_t nd_read(uint64_t offset, void *buffer, uint32_t length)
     if (!lock()) {
         return ND_STATUS_INVALID_DEVICE_STATE;
     }
-    int32_t status = read_into(offset, length, buffer, NULL);
+    int32_t status = read_into(netdisk.volume, offset, length, buffer, NULL);
     unlock();
     return status;
 }
@@ -842,7 +850,7 @@ static NTSTATUS NTAPI nd_dispatch_read(PDEVICE_OBJECT device, PIRP irp)
         trace("read: rejected at irql", KeGetCurrentIrql());
         return complete(irp, ND_STATUS_INVALID_DEVICE_STATE, 0);
     }
-    int32_t status = read_into(offset, length, linear, segments);
+    int32_t status = read_into(netdisk.volume, offset, length, linear, segments);
     if (verbose || !NT_SUCCESS(status)) {
         trace("read: status", (uint32_t)status);
     }
@@ -951,9 +959,9 @@ static int32_t nd_install(void)
     }
     uint8_t info[16];
     netdisk.disk_size = sizeof info;
-    transfer_t t = {.length = sizeof info, .linear = info};
+    transfer_t t = {.volume = netdisk.volume, .length = sizeof info, .linear = info};
     trace("install: info request", 0);
-    status = transfer_run(&t, NLU1_OP_INFO, 0);
+    status = transfer_run(&t, NLU2_OP_INFO, 0);
     trace("install: info status", (uint32_t)status);
     if (NT_SUCCESS(status)) {
         netdisk.disk_size = (uint64_t)get_le32(info) | (uint64_t)get_le32(info + 4) << 32;
@@ -980,4 +988,31 @@ static int32_t nd_uninstall(void)
         g_device = NULL;
     }
     return STATUS_SUCCESS;
+}
+
+static int32_t nd_fetch(uint32_t volume, uint64_t offset, void *buffer, uint32_t length)
+{
+    if (!lock()) {
+        return ND_STATUS_INVALID_DEVICE_STATE;
+    }
+    int32_t status = read_into(volume, offset, length, buffer, NULL);
+    unlock();
+    return status;
+}
+
+static int32_t nd_select(uint32_t volume)
+{
+    if (!lock()) {
+        return ND_STATUS_INVALID_DEVICE_STATE;
+    }
+    uint8_t info[16];
+    transfer_t t = {.volume = volume, .length = sizeof info, .linear = info};
+    int32_t status = transfer_run(&t, NLU2_OP_INFO, 0);
+    if (NT_SUCCESS(status)) {
+        netdisk.volume = volume;
+        netdisk.disk_size = (uint64_t)get_le32(info) | (uint64_t)get_le32(info + 4) << 32;
+        netdisk.disk_crc32 = get_le32(info + 12);
+    }
+    unlock();
+    return status;
 }

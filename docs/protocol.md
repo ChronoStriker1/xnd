@@ -57,20 +57,49 @@ repeat 512 times:
 
 An image whose size is not a multiple of 2048 ends with a truncated sector.
 
-## NLU1 over UDP
+## NLU2 over UDP
 
-The resident network disk uses NLU1. It runs on the same port as NLR1, over UDP, because the resident driver has no TCP stack. Each request is one datagram with the NLR1 request layout and magic `NLU1`. Only `INFO` and `READ` exist, and a `READ` asks for 1 to 32768 bytes.
+The resident network disk uses NLU2. It runs on the same port as NLR1, over UDP, because the resident driver has no TCP stack. Each request is one datagram of 28 bytes: the NLR1 request layout with magic `NLU2`, followed by a 4-byte volume number. Only `INFO` and `READ` exist, and a `READ` asks for 1 to 32768 bytes. A `LOG` datagram carries trace text after the 28-byte header and gets no reply.
+
+| Volume | Contents |
+|---|---|
+| 0 to N-1 | game partition of each image in the library, sorted by file name; with `--image` or `--pattern`, volume 0 is that image |
+| `0xFFFFFFFF` | the game catalog |
+| `0x80000000` + n | cover of game n, if it has one |
 
 Each reply datagram starts with a 20-byte header:
 
 | Offset | Size | Field |
 |---|---|---|
-| 0 | 4 | magic `NLU1` |
+| 0 | 4 | magic `NLU2` |
 | 4 | 4 | request ID |
-| 8 | 4 | status, as in NLR1 |
+| 8 | 4 | status, as in NLR1; an unknown volume is `BAD_REQUEST` |
 | 12 | 4 | offset of this chunk within the requested range |
 | 16 | 4 | requested length |
 
 A successful `READ` is answered with one datagram per 1024-byte chunk, the last one possibly shorter. An error is one datagram with no payload. The `INFO` reply is one datagram carrying the 16-byte `INFO` payload.
 
 The client tracks which chunks arrived. If the range is incomplete after a timeout, it repeats the request under a new ID and discards late replies to the old one. The server keeps no state, so a repeated request is harmless. A read succeeds only when every chunk has arrived. It fails with an error after 30 seconds without completion.
+
+## Catalog
+
+The catalog volume starts with a 16-byte header: magic `NLC1`, game count (4 bytes), record size (4 bytes, 1544), and cover width and height (2 bytes each, 192 and 272). One record per game follows:
+
+| Size | Field |
+|---|---|
+| 4 | volume number |
+| 4 | title ID from the XBE certificate |
+| 8 | game partition size |
+| 4 | XBE region mask |
+| 4 | cover size in bytes, or 0 |
+| 16 | serial, such as `AT-001` |
+| 128 | title |
+| 48 | region |
+| 16 | release date, `YYYY-MM-DD` |
+| 64 | developer |
+| 64 | publisher |
+| 64 | genres |
+| 96 | image file name |
+| 1024 | summary |
+
+Text fields are UTF-8, zero-padded, and never split a character. A cover is 192 x 272 pixels of 32-bit BGRA, top row first.

@@ -2,6 +2,7 @@ import socket
 import struct
 import sys
 import tempfile
+import types
 import threading
 import unittest
 import zlib
@@ -91,26 +92,40 @@ class ServerTest(unittest.TestCase):
 
 
 class UdpTest(unittest.TestCase):
-    def request(self, op, request_id, length, offset):
-        return struct.pack("<4sIIIQ", b"NLU1", op, request_id, length, offset)
+    def request(self, op, request_id, length, offset, volume=0):
+        return struct.pack("<4sIIIQI", b"NLU2", op, request_id, length, offset, volume)
 
     def test_read_is_chunked_and_complete(self):
         image = nlserve.PatternImage(10 * 2048)
-        replies = nlserve.udp_replies(image, self.request(2, 7, 2500, 100))
+        replies = nlserve.udp_replies(nlserve.single_volume(image), self.request(2, 7, 2500, 100))
         self.assertEqual(len(replies), 3)
         data = b""
         for at, reply in zip((0, 1024, 2048), replies):
-            self.assertEqual(struct.unpack_from("<4sIiII", reply), (b"NLU1", 7, 0, at, 2500))
+            self.assertEqual(struct.unpack_from("<4sIiII", reply), (b"NLU2", 7, 0, at, 2500))
             data += reply[20:]
         self.assertEqual(data, nlserve.pattern_sector(0)[100:] + nlserve.pattern_sector(1)[:552])
 
     def test_info_and_errors(self):
         image = nlserve.PatternImage(4096)
-        info = nlserve.udp_replies(image, self.request(1, 1, 0, 0))
+        volumes = nlserve.single_volume(image)
+        info = nlserve.udp_replies(volumes, self.request(1, 1, 0, 0))
         self.assertEqual(struct.unpack("<QII", info[0][20:]), (4096, 0, image.crc32))
-        self.assertEqual(struct.unpack_from("<4sIiII", nlserve.udp_replies(image, self.request(2, 2, 1, 4096))[0])[2], 2)
-        self.assertEqual(struct.unpack_from("<4sIiII", nlserve.udp_replies(image, self.request(2, 3, 32769, 0))[0])[2], 1)
-        self.assertIsNone(nlserve.udp_replies(image, b"NLR1" + bytes(20)))
+        status = lambda replies: struct.unpack_from("<4sIiII", replies[0])[2]
+        self.assertEqual(status(nlserve.udp_replies(volumes, self.request(2, 2, 1, 4096))), 2)
+        self.assertEqual(status(nlserve.udp_replies(volumes, self.request(2, 3, 32769, 0))), 1)
+        self.assertEqual(status(nlserve.udp_replies(volumes, self.request(2, 4, 16, 0, volume=5))), 1)
+        self.assertIsNone(nlserve.udp_replies(volumes, b"NLU1" + bytes(24)))
+
+    def test_library_volumes(self):
+        with tempfile.NamedTemporaryFile() as handle:
+            handle.write(b"x" * 100 + b"game partition")
+            handle.flush()
+            game = types.SimpleNamespace(path=Path(handle.name), offset=100, size=14, cover=b"\1\2")
+            volumes = nlserve.library_volumes([game], b"catalog")
+            read = lambda volume, length: nlserve.udp_replies(volumes, self.request(2, 1, length, 0, volume))[0][20:]
+            self.assertEqual(read(0, 14), b"game partition")
+            self.assertEqual(read(nlserve.CATALOG_VOLUME, 7), b"catalog")
+            self.assertEqual(read(nlserve.COVER_VOLUME, 2), b"\1\2")
 
 
 if __name__ == "__main__":
