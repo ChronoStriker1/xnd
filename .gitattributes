@@ -1,0 +1,2 @@
+# Preserve the exact bytes and formatting of third-party research snapshots.
+research/sources/** -text -whitespace

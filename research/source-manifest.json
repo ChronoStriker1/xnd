@@ -1,0 +1,227 @@
+{
+  "researchDate": "2026-10-29",
+  "method": "Connected GitHub file fetch and public web search. No Xbox code was executed and no console was accessed.",
+  "files": [
+    {
+      "key": "cdromimagedrv.asm",
+      "url": "https://github.com/Rocky5/Xbox-Softmodding-Tool/blob/master/App%20Sources/NKPatcher/Main%20NKP11/cdromimagedrv.asm",
+      "modified": "2017-01-25T04:04:23Z",
+      "pin": {
+        "url": "https://github.com/Rocky5/Xbox-Softmodding-Tool/blob/53203aa1c1272468c9374f260233f92557c9f324/App%20Sources/NKPatcher/Main%20NKP11/cdromimagedrv.asm",
+        "sha": "53203aa1c1272468c9374f260233f92557c9f324",
+        "same": true
+      },
+      "lines": 1077,
+      "localPath": "research/sources/cdromimagedrv.asm",
+      "sha256": "e743d16a639f4094c2374e81eb85764d666f89ef450b24a51692d815afca946f"
+    },
+    {
+      "key": "nkpatcher.asm",
+      "url": "https://github.com/Rocky5/Xbox-Softmodding-Tool/blob/master/App%20Sources/NKPatcher/Main%20NKP11/nkpatcher.asm",
+      "modified": "2020-01-08T02:31:04Z",
+      "pin": null,
+      "lines": 1518,
+      "localPath": "research/sources/nkpatcher.asm",
+      "sha256": "78387b5c86d5e6dc1aad786a55d2c2a9e2a2c6f90cfbbdd4144ea619defb985d"
+    },
+    {
+      "key": "nvnetdrv.c",
+      "url": "https://github.com/XboxDev/nxdk/blob/master/lib/net/nvnetdrv/nvnetdrv.c",
+      "modified": "2026-04-25T13:12:22Z",
+      "pin": {
+        "url": "https://github.com/XboxDev/nxdk/blob/8d8438186c5dcf1187672b686a91c4603be9e111/lib/net/nvnetdrv/nvnetdrv.c",
+        "sha": "8d8438186c5dcf1187672b686a91c4603be9e111",
+        "same": true
+      },
+      "lines": 670,
+      "localPath": "research/sources/nvnetdrv.c",
+      "sha256": "efd371a9b4702883401e9d4babc22f260b170980b4a556c0e969d0381489943c"
+    },
+    {
+      "key": "nxdk-net.c",
+      "url": "https://github.com/XboxDev/nxdk/blob/master/lib/nxdk/net.c",
+      "modified": "2025-01-28T18:55:32Z",
+      "pin": null,
+      "lines": 161,
+      "localPath": "research/sources/nxdk-net.c",
+      "sha256": "1f53bf20281f37e0554c0546efa9dee99902f22bde6b01f347900d0353c7f756"
+    },
+    {
+      "key": "nxdk-README.md",
+      "url": "https://github.com/XboxDev/nxdk/blob/master/README.md",
+      "modified": "2025-02-21T04:44:27Z",
+      "pin": null,
+      "lines": 77,
+      "localPath": "research/sources/nxdk-README.md",
+      "sha256": "09d502eb9878069553e24c4f687367d8a828687ba823ec18c282d163ed4c9da2"
+    },
+    {
+      "key": "opl-device-smb.c",
+      "url": "https://github.com/ps2homebrew/Open-PS2-Loader/blob/master/modules/iopcore/cdvdman/device-smb.c",
+      "modified": "2024-12-15T23:34:43Z",
+      "pin": {
+        "url": "https://github.com/ps2homebrew/Open-PS2-Loader/blob/b3a2199795fe89ba7e2dd7b843354472dff2c3eb/modules/iopcore/cdvdman/device-smb.c",
+        "sha": "b3a2199795fe89ba7e2dd7b843354472dff2c3eb",
+        "same": true
+      },
+      "lines": 158,
+      "localPath": "research/sources/opl-device-smb.c",
+      "sha256": "8a7672ae247a44807b180b091f9e6287fad72fea4b180d47e7992ce3bd2dbdcd"
+    },
+    {
+      "key": "opl-smb.c",
+      "url": "https://github.com/ps2homebrew/Open-PS2-Loader/blob/master/modules/iopcore/cdvdman/smb.c",
+      "modified": "2021-06-28T07:29:38Z",
+      "pin": null,
+      "lines": 803,
+      "localPath": "research/sources/opl-smb.c",
+      "sha256": "fb6ce40eeab436437bb4d8e6b15a4b83bbf004e033baaedd0e1d888db579942b"
+    },
+    {
+      "key": "opl-iopmgr.c",
+      "url": "https://github.com/ps2homebrew/Open-PS2-Loader/blob/master/ee_core/src/iopmgr.c",
+      "modified": "2026-10-03T16:04:15Z",
+      "pin": null,
+      "lines": 279,
+      "localPath": "research/sources/opl-iopmgr.c",
+      "sha256": "17590b5218ff18ef9ea936c13ca4147421c12083500cfb8a6f2fff3043631f22"
+    },
+    {
+      "key": "nkp-xboxapp",
+      "url": "https://github.com/Rocky5/Xbox-Softmodding-Tool/blob/master/App%20Sources/NKPatcher/Main%20NKP11/xboxapp.asm",
+      "modified": "2017-01-25T04:04:23Z",
+      "pin": null,
+      "lines": 314,
+      "localPath": "research/sources/nkp-xboxapp.asm",
+      "sha256": "d6552e9597409fdffe0de19f9694bcbb47f31ee4ff025caa29bbd784d75e5b19"
+    },
+    {
+      "key": "nk-top.asm",
+      "url": "https://github.com/Rocky5/Xbox-Softmodding-Tool/blob/master/App%20Sources/NKPatcher/Main%20NKP11/NKP_top.asm",
+      "modified": "2017-08-09T23:18:58Z",
+      "pin": null,
+      "lines": 629,
+      "localPath": "research/sources/nk-top.asm",
+      "sha256": "06ca36779ec9633981460a3ab0fdc3ac1a1aa9df2df3be7ddd29491171e8ac4d"
+    },
+    {
+      "key": "stellar-readme",
+      "url": "https://github.com/MakeMHz/project-stellar/blob/main/README.md",
+      "modified": "2024-03-06T06:06:42Z",
+      "pin": null,
+      "lines": 36,
+      "localPath": "research/sources/stellar-readme",
+      "sha256": "7da5e0aea93dd22bf36891e0c0d84d8e4d3f6a526b35945c16d1e451df5d1e51"
+    },
+    {
+      "key": "stellar-nvnet.c",
+      "url": "https://github.com/MakeMHz/stellar-nxdk-public/blob/master/lib/net/nvnetdrv/nvnetdrv.c",
+      "modified": "2022-12-03T21:03:37Z",
+      "pin": null,
+      "lines": 782,
+      "localPath": "research/sources/stellar-nvnet.c",
+      "sha256": "627ecdebef244453179da0f36c7a12e537f311a3c8451f24791d96eaaa0e762b"
+    },
+    {
+      "key": "libsmb2-README",
+      "url": "https://github.com/sahlberg/libsmb2/blob/master/README",
+      "modified": "2026-10-18T08:57:14Z",
+      "pin": null,
+      "lines": 458,
+      "localPath": "research/sources/libsmb2-README",
+      "sha256": "2ae28929545a010bd08cf859c568c9c383b8331d20554ce00f0e05b02b6fab2d"
+    },
+    {
+      "key": "cerbios-nfo",
+      "url": "https://github.com/Cerbios/Cerbios-Xbox/blob/main/Cerbios.nfo",
+      "modified": "2025-01-10T04:04:22Z",
+      "pin": null,
+      "lines": 562,
+      "localPath": "research/sources/cerbios-nfo",
+      "sha256": "b35b49916ae29aacc87ecf86ac7b2467078c75c4735651f4377c56e9981513bc"
+    },
+    {
+      "key": "oxos-readme",
+      "url": "https://github.com/kooscode/oxos/blob/main/README.md",
+      "modified": "2026-10-29T04:53:50Z",
+      "pin": null,
+      "lines": 306,
+      "localPath": "research/sources/oxos-readme",
+      "sha256": "85e0ab84b2ef12d8810c60ccaa13b01b5fd5714589b3c432702e5824b20d3ea9"
+    },
+    {
+      "key": "oxos-kernel-readme",
+      "url": "https://github.com/kooscode/oxos/blob/main/kernel/README.md",
+      "modified": "2026-10-29T05:02:12Z",
+      "pin": null,
+      "lines": 215,
+      "localPath": "research/sources/oxos-kernel-readme",
+      "sha256": "a47ba04ad9e2812e877859c8f2a5a277e0b6e1a732f44f4a77b0c81758d7f274"
+    },
+    {
+      "key": "oxos-netboot",
+      "url": "https://github.com/kooscode/oxos/blob/main/spec/oxos-internal/09-netboot.md",
+      "modified": "2026-10-28T06:48:19Z",
+      "pin": null,
+      "lines": 111,
+      "localPath": "research/sources/oxos-netboot",
+      "sha256": "464db7b16f88f7d02783a94f0fc159593a9cbe743bbc9aa3885860b6ffcf14fb"
+    },
+    {
+      "key": "oxos-virtual-discs",
+      "url": "https://github.com/kooscode/oxos/blob/main/spec/oxos-internal/16-virtual-discs.md",
+      "modified": "2026-10-28T07:27:39Z",
+      "pin": null,
+      "lines": 116,
+      "localPath": "research/sources/oxos-virtual-discs",
+      "sha256": "00e145e0ed7d77cf4f05032394a7e84b13890f9a166812305b6b796df38cb4e3"
+    },
+    {
+      "key": "oxos-quick.S",
+      "url": "https://github.com/kooscode/oxos/blob/main/kernel/src/arch/quick.S",
+      "modified": "2026-10-27T06:06:34Z",
+      "pin": null,
+      "lines": 37,
+      "localPath": "research/sources/oxos-quick.S",
+      "sha256": "10dabfbc2bb0c176cf6fe5aea00bf3d01341f00ed529f544a92798b5cf37e5a4"
+    },
+    {
+      "key": "oxos-debug-serial",
+      "url": "https://github.com/kooscode/oxos/blob/main/spec/oxos-internal/03-debug-serial.md",
+      "modified": "2026-10-28T06:48:19Z",
+      "pin": {
+        "url": "https://github.com/kooscode/oxos/blob/bfec2af8a33528c835cc9dada484142ecaf58f21/spec/oxos-internal/03-debug-serial.md",
+        "sha": "bfec2af8a33528c835cc9dada484142ecaf58f21",
+        "same": true
+      },
+      "lines": 81,
+      "localPath": "research/sources/oxos-debug-serial",
+      "sha256": "3c811e00d1e93d66dae7f3f6e24c14271fdfcec8792508948b0107d58f32a8dd"
+    },
+    {
+      "key": "stellar-attach-readme",
+      "url": "https://github.com/MakeMHz/stellar-attach/blob/main/README.md",
+      "modified": "2024-08-15T22:05:22Z",
+      "pin": null,
+      "lines": 71,
+      "localPath": "research/sources/stellar-attach-readme",
+      "sha256": "88f5ecc67e9bac0daded38643d2adeb994690aa12c267801ca2bc9da54878b52"
+    },
+    {
+      "key": "oxos-vdisc.cpp",
+      "url": "https://github.com/kooscode/oxos/blob/main/kernel/src/vd/vdisc.cpp",
+      "localPath": "research/sources/oxos-vdisc.cpp",
+      "lines": 637,
+      "sha256": "609a701fb402e7bf761755ea36d88249de5e190291278778c2cb6a7f7dba7edb"
+    },
+    {
+      "key": "theseus-readme",
+      "url": "https://github.com/MrMilenko/Theseus/blob/main/README.md",
+      "localPath": "research/sources/theseus-readme",
+      "sha256": "435b0031c27bc4698fdc2b663c4c0fac154b0da56747c8103af2fc7c1200cad0",
+      "lines": 448,
+      "note": "Dashboard reference investigated during research. It does not provide the proposed resident network-disc driver."
+    }
+  ],
+  "snapshotNote": "Hashes describe the preserved research copies. They do not authenticate the upstream repositories. Only entries with a matching pin record were compared against a commit-specific fetch."
+}
