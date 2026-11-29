@@ -14,7 +14,7 @@ import urllib.request
 SECTOR = 2048
 XDVDFS_MAGIC = b"MICROSOFT*XBOX*MEDIA"
 REDUMP_GAME_PARTITION = 0x18300000
-IMAGE_SUFFIXES = {".iso", ".xiso"}
+IMAGE_SUFFIXES = {".iso", ".xiso", ".zar"}
 COVER_WIDTH, COVER_HEIGHT = 192, 272
 XDB_RAW = "https://raw.githubusercontent.com/xemu-project/xdb/main/titles"
 GAMEDB_URL = "https://github.com/niemasd/GameDB-XBOX/releases/latest/download/XBOX.data.json"
@@ -38,16 +38,58 @@ class GameInfo:
     sources: list = field(default_factory=list)
 
 
+class PartitionFile:
+    """The XDVDFS game partition of an XISO or Redump image file."""
+
+    kind = 1
+    crc32 = 0
+
+    def __init__(self, path, offset):
+        self.path = path
+        self.offset = offset
+        self.size = path.stat().st_size - offset
+
+    def read(self, offset, length):
+        with self.path.open("rb") as handle:
+            data = os.pread(handle.fileno(), length, self.offset + offset)
+        if len(data) != length:
+            raise OSError(f"short read: {len(data)} of {length} bytes")
+        return data
+
+
+class ArchiveDisc:
+    """An XDVDFS disc built on the fly from the files in a ZArchive."""
+
+    kind = 2
+    crc32 = 0
+
+    def __init__(self, path):
+        import xdvdfs
+        import zarchive
+        self.path = path
+        self.archive = zarchive.ZArchiveReader(path)
+        files = sorted(((p, n.size, n.offset) for p, n in self.archive.walk() if n.is_file), key=lambda f: f[2])
+        self.disc = xdvdfs.VirtualDisc(files, self.archive.read)
+        self.size = self.disc.size
+        self.default_xbe = next((n for p, n in self.archive.walk() if p.lower() == "default.xbe"), None)
+
+    def read(self, offset, length):
+        return self.disc.read(offset, length)
+
+
 @dataclass
 class Game:
     path: Path
-    offset: int
-    size: int
+    disc: object
     title_id: int
     xbe_title: str
     xbe_regions: int
     info: GameInfo
     cover: bytes = b""
+
+    @property
+    def size(self):
+        return self.disc.size
 
     @property
     def serial(self):
@@ -101,7 +143,13 @@ def read_certificate(xbe):
 
 
 def probe_image(path):
-    """Return (partition offset, partition size, title id, XBE title, region mask) or None."""
+    """Return (disc, title id, XBE title, region mask), or None if this is not an Xbox game image."""
+    if path.suffix.lower() == ".zar":
+        disc = ArchiveDisc(path)
+        if disc.default_xbe is None:
+            return None
+        xbe = disc.archive.read(disc.default_xbe.offset, min(disc.default_xbe.size, 1 << 20))
+        return (disc, *read_certificate(xbe))
     with path.open("rb") as handle:
         offset = game_partition(handle)
         if offset is None:
@@ -112,7 +160,7 @@ def probe_image(path):
         sector, size = entry
         handle.seek(offset + sector * SECTOR)
         title_id, name, regions = read_certificate(handle.read(min(size, 1 << 20)))
-    return offset, path.stat().st_size - offset, title_id, name, regions
+    return PartitionFile(path, offset), title_id, name, regions
 
 
 class Metadata:
@@ -245,9 +293,12 @@ def image_files(folders):
     found = []
     for folder in folders:
         for path in Path(folder).rglob("*"):
-            if path.suffix.lower() in IMAGE_SUFFIXES and path.is_file() and path.resolve() not in seen:
-                seen.add(path.resolve())
-                found.append(path)
+            if path.suffix.lower() not in IMAGE_SUFFIXES or not path.is_file() or path.resolve() in seen:
+                continue
+            if path.suffix.lower() != ".zar" and path.with_suffix(".zar").is_file():
+                continue
+            seen.add(path.resolve())
+            found.append(path)
     return sorted(found, key=lambda p: p.name.lower())
 
 
@@ -262,9 +313,9 @@ def scan(folders, metadata, log=print):
         if probed is None:
             log({"event": "image-skipped", "file": path.name, "error": "no XDVDFS game partition"})
             continue
-        offset, size, title_id, xbe_title, regions = probed
+        disc, title_id, xbe_title, regions = probed
         info, cover = metadata.lookup(title_id, xbe_title, regions)
-        game = Game(path, offset, size, title_id, xbe_title, regions, info, cover_pixels(cover))
+        game = Game(path, disc, title_id, xbe_title, regions, info, cover_pixels(cover))
         games.append(game)
         log({"event": "image-indexed", "file": path.name, "serial": game.serial, "title": info.title,
              "sources": info.sources, "cover": bool(game.cover)})

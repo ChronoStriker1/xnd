@@ -1,0 +1,85 @@
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import xdvdfs  # noqa: E402
+import zar_convert  # noqa: E402
+from test_library import fake_xiso  # noqa: E402
+
+
+def lookup(read, path):
+    """Find a path the way the kernel does: a binary search on upper-cased names in each directory tree."""
+    volume = read(32 * 2048, 2048)
+    sector, size = struct.unpack_from("<II", volume, 0x14)
+    for part in path.split("/"):
+        table = read(sector * 2048, size)
+        node = 0
+        while True:
+            left, right, start, length, attributes, n = xdvdfs.ENTRY.unpack_from(table, node * 4)
+            name = table[node * 4 + 14:node * 4 + 14 + n].decode("latin-1")
+            if name.upper() == part.upper():
+                sector, size = start, length
+                break
+            node = left if part.upper() < name.upper() else right
+            if node == 0:
+                return None
+    return sector, size
+
+
+class VirtualDiscTest(unittest.TestCase):
+    def setUp(self):
+        self.source = bytes(range(256)) * 1000
+        names = ["default.xbe", "Media/Intro.bik", "media/a.txt", "Zeta.bin"] + [f"many/f{i:03}.dat" for i in range(150)]
+        self.files = [(n, 3000 + i, i * 100) for i, n in enumerate(names)] + [("empty.dat", 0, 0)]
+        self.disc = xdvdfs.VirtualDisc(self.files, lambda at, n: self.source[at:at + n])
+
+    def test_every_file_is_found_by_kernel_style_lookup_with_its_bytes(self):
+        for path, size, source in self.files:
+            found = lookup(self.disc.read, path)
+            self.assertIsNotNone(found, path)
+            sector, length = found
+            self.assertEqual(length, size)
+            self.assertEqual(self.disc.read(sector * 2048, size), self.source[source:source + size])
+
+    def test_walk_lists_files_and_directories(self):
+        entries = {p.upper(): d for p, _, _, d in xdvdfs.walk(self.disc.read)}
+        self.assertTrue(entries["MEDIA"])
+        self.assertTrue(entries["MANY"])
+        self.assertFalse(entries["MANY/F149.DAT"])
+        self.assertEqual(len([d for d in entries.values() if not d]), len(self.files))
+
+    def test_large_directory_entries_never_cross_sectors(self):
+        sector, size = lookup(self.disc.read, "many")
+        self.assertGreater(size, 2048)
+        table = self.disc.read(sector * 2048, size)
+        offsets = []
+        nodes = [0]
+        while nodes:
+            node = nodes.pop()
+            left, right, _, _, _, n = xdvdfs.ENTRY.unpack_from(table, node * 4)
+            offsets.append((node * 4, 14 + n))
+            nodes += [c for c in (left, right) if c]
+        for at, length in offsets:
+            self.assertEqual(at // 2048, (at + length - 1) // 2048)
+
+    def test_reads_past_end_are_rejected(self):
+        with self.assertRaises(ValueError):
+            self.disc.read(self.disc.size - 1, 2)
+
+
+class ConvertTest(unittest.TestCase):
+    def test_convert_and_verify_xiso(self):
+        with tempfile.TemporaryDirectory() as folder:
+            image = Path(folder) / "game.iso"
+            image.write_bytes(fake_xiso(0x41540001, "Touge R (JPN)", 7))
+            archive = Path(folder) / "game.zar"
+            zar_convert.convert(image, archive, log=lambda *_: None)
+            self.assertEqual(zar_convert.verify(image, archive), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

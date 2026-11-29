@@ -1,0 +1,98 @@
+"""Convert Xbox XISO or Redump images to ZArchive (.zar) and verify the result file by file.
+
+usage: zar_convert.py convert IMAGE [OUTPUT.zar]
+       zar_convert.py verify IMAGE ARCHIVE.zar
+"""
+
+import hashlib
+import os
+from pathlib import Path
+import sys
+
+import library
+import xdvdfs
+import zarchive
+
+CHUNK = 1 << 20
+
+
+def image_reader(handle, offset):
+    def read(at, length):
+        data = os.pread(handle.fileno(), length, offset + at)
+        if len(data) != length:
+            raise OSError(f"short read at {offset + at}")
+        return data
+    return read
+
+
+def image_entries(path):
+    handle = open(path, "rb")
+    offset = library.game_partition(handle)
+    if offset is None:
+        raise ValueError(f"{path} has no XDVDFS game partition")
+    read = image_reader(handle, 0)
+    return handle, offset, list(xdvdfs.walk(read, offset))
+
+
+def convert(image, output, log=print):
+    handle, offset, entries = image_entries(image)
+    partial = output.with_name(output.name + ".part")
+    writer = zarchive.ZArchiveWriter(partial)
+    for path, _, _, is_directory in entries:
+        if is_directory:
+            writer.add_directory(path)
+    files = sorted((e for e in entries if not e[3]), key=lambda e: (e[1], e[0]))
+    for path, sector, size, _ in files:
+        start = offset + sector * xdvdfs.SECTOR
+        writer.add_file(path, (os.pread(handle.fileno(), min(CHUNK, size - at), start + at)
+                               for at in range(0, size, CHUNK)))
+    writer.close()
+    handle.close()
+    partial.rename(output)
+    log(f"{output.name}: {len(files)} files, {os.path.getsize(image)} -> {os.path.getsize(output)} bytes")
+
+
+def virtual_disc(reader):
+    files = sorted(((p, n.size, n.offset) for p, n in reader.walk() if n.is_file), key=lambda f: f[2])
+    return xdvdfs.VirtualDisc(files, reader.read)
+
+
+def digest(read, start, size):
+    h = hashlib.sha256()
+    for at in range(0, size, CHUNK):
+        h.update(read(start + at, min(CHUNK, size - at)))
+    return h.hexdigest()
+
+
+def verify(image, archive):
+    """Compare every file in the image with the same file read back through the virtual disc."""
+    handle, offset, entries = image_entries(image)
+    original = {p.upper(): (s, n) for p, s, n, d in entries if not d}
+    disc = virtual_disc(zarchive.ZArchiveReader(archive))
+    rebuilt = {p.upper(): (s, n) for p, s, n, d in xdvdfs.walk(disc.read) if not d}
+    if original.keys() != rebuilt.keys():
+        raise ValueError(f"file lists differ: {sorted(original.keys() ^ rebuilt.keys())[:10]}")
+    read_image = image_reader(handle, offset)
+    for path, (sector, size) in original.items():
+        new_sector, new_size = rebuilt[path]
+        if size != new_size or digest(read_image, sector * xdvdfs.SECTOR, size) != digest(
+                disc.read, new_sector * xdvdfs.SECTOR, size):
+            raise ValueError(f"{path} differs")
+    handle.close()
+    return len(original)
+
+
+def main(argv):
+    if len(argv) >= 3 and argv[1] == "convert":
+        image = Path(argv[2])
+        convert(image, Path(argv[3]) if len(argv) > 3 else image.with_suffix(".zar"))
+    elif len(argv) == 4 and argv[1] == "verify":
+        print(f"{verify(Path(argv[2]), Path(argv[3]))} files identical")
+    else:
+        print(__doc__, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

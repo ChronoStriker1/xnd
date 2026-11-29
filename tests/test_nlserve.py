@@ -120,7 +120,8 @@ class UdpTest(unittest.TestCase):
         with tempfile.NamedTemporaryFile() as handle:
             handle.write(b"x" * 100 + b"game partition")
             handle.flush()
-            game = types.SimpleNamespace(path=Path(handle.name), offset=100, size=14, cover=b"\1\2")
+            game = types.SimpleNamespace(disc=nlserve.FileImage(Path(handle.name), 100, 14, checksum=False),
+                                         cover=b"\1\2")
             volumes = nlserve.library_volumes([game], b"catalog")
             read = lambda volume, length: nlserve.udp_replies(volumes, self.request(2, 1, length, 0, volume))[0][20:]
             self.assertEqual(read(0, 14), b"game partition")

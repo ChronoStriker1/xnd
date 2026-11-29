@@ -26,3 +26,9 @@ Hangs after the kernel loads its 3 MB `default.xbe` over the network, before the
 - Not the cause: leaving the NIC running, stopping it before launch, resetting it after every read, the module's position in memory, or a `wbinvd` after each read.
 
 The difference is therefore in how reads are served, not the data. Untested ideas: completing reads asynchronously (`STATUS_PENDING` plus a DPC, as the IDE driver does), and writing cache pages without clearing CR0.WP. OutRun 2 is the only one of the seven images that is region-locked to Japan and the only one with Xbox Live code.
+
+## ZArchive images
+
+All seven T-En images were converted on TOWER with `host/zar_convert.py` (2 min 33 s in total, 9 to 55 percent smaller) and every file in each archive was compared with the ISO through the virtual disc: all identical. From `.zar`, Touge R reached a race, and Drihoo, Kikou Heidan J-Phoenix +, Thousand Land and The Wild Rings reached their title screens or intro videos. The `.iso` and `.zip` of those five were then deleted; The Wild Rings' bundled save data was kept in an `extras` folder and the translation readmes remain in the collection's Docs zip.
+
+Metal Wolf Chaos hangs exactly like OutRun 2, from its `.iso` as well as its `.zar`: 124 reads load its XBE and then the console stops. Their original `.iso` and `.zip` files are kept until they work.

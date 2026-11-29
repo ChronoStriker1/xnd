@@ -35,7 +35,16 @@ On Unraid with the Compose Manager plugin, register the folder as an indirect pr
 
 ## Pick a game from the network
 
-Put XISO or Redump images (or links to them) in one or more folders and serve them:
+Put XISO, Redump or ZArchive (`.zar`) images (or links to them) in one or more folders and serve them. When a folder holds both `name.iso` and `name.zar`, only the `.zar` is served.
+
+`.zar` files are [ZArchive](https://github.com/Exzap/ZArchive) archives: the game's files compressed with zstd. The server builds an XDVDFS disc from the archive on the fly, keeping the files in their original disc order. Convert and check an image with:
+
+```sh
+python3 host/zar_convert.py convert game.iso          # writes game.zar
+python3 host/zar_convert.py verify game.iso game.zar  # compares every file
+```
+
+Both need Python 3.14 or newer for `compression.zstd`; the Docker image uses 3.14. To convert on the server, run them in the container with the library mounted somewhere other than `/lib`.
 
 ```sh
 python3 host/nlserve.py --library ~/xbox-games --igdb-credentials ~/.config/xbox-netloader/igdb \

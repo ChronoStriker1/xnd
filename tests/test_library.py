@@ -1,6 +1,7 @@
 import struct
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
@@ -39,7 +40,8 @@ class LibraryTest(unittest.TestCase):
         with tempfile.NamedTemporaryFile(suffix=".iso") as handle:
             handle.write(data)
             handle.flush()
-            return library.probe_image(Path(handle.name))
+            probed = library.probe_image(Path(handle.name))
+            return probed and (probed[0].offset, probed[0].size, *probed[1:])
 
     def test_probe_xiso(self):
         data = fake_xiso(0x41540001, "Touge R (JPN)", 7)
@@ -52,9 +54,24 @@ class LibraryTest(unittest.TestCase):
     def test_not_an_xbox_image(self):
         self.assertIsNone(self.probe(bytes(40 * 2048)))
 
+    def test_probe_zar_serves_the_same_xbe(self):
+        import zar_convert
+        with tempfile.TemporaryDirectory() as folder:
+            image = Path(folder) / "game.iso"
+            data = fake_xiso(0x41540001, "Touge R (JPN)", 7)
+            image.write_bytes(data)
+            zar_convert.convert(image, Path(folder) / "game.zar", log=lambda *_: None)
+            disc, *cert = library.probe_image(Path(folder) / "game.zar")
+            self.assertEqual(cert, [0x41540001, "Touge R (JPN)", 7])
+            xbe = data[35 * 2048:35 * 2048 + 0x400]
+            import xdvdfs
+            entry = {p: (s, n) for p, s, n, _ in xdvdfs.walk(disc.read)}["default.xbe"]
+            self.assertEqual(disc.read(entry[0] * 2048, entry[1]), xbe)
+
     def test_catalog_layout(self):
         info = library.GameInfo(title="Touge R", region="Japan", release_date="2002-01-24")
-        game = library.Game(Path("/x/touge.iso"), 0, 4096, 0x41540001, "Touge R (JPN)", 7, info, b"")
+        disc = types.SimpleNamespace(size=4096)
+        game = library.Game(Path("/x/touge.iso"), disc, 0x41540001, "Touge R (JPN)", 7, info, b"")
         data = library.catalog([game])
         self.assertEqual(data[:16], b"NLC1" + struct.pack("<IIHH", 1, library.RECORD.size, 192, 272))
         record = library.RECORD.unpack_from(data, 16)
@@ -71,8 +88,9 @@ class LibraryTest(unittest.TestCase):
             (Path(a) / "notes.txt").write_bytes(b"n")
             (Path(a) / "half.iso.part").write_bytes(b"p")
             (Path(b) / "link.iso").symlink_to(Path(a) / "alpha.XISO")
+            (Path(a) / "sub" / "Zeta.zar").write_bytes(b"z")
             names = [p.name for p in library.image_files([a, b])]
-            self.assertEqual(names, ["alpha.XISO", "Zeta.iso"])
+            self.assertEqual(names, ["alpha.XISO", "Zeta.zar"])
 
     def test_text_never_splits_utf8(self):
         self.assertEqual(library.text("峠R", 4), "峠".encode())

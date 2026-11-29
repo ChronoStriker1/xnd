@@ -100,7 +100,7 @@ def single_volume(image):
 def library_volumes(games, catalog_bytes):
     volumes = {CATALOG_VOLUME: BytesImage(catalog_bytes)}
     for index, game in enumerate(games):
-        volumes[index] = FileImage(game.path, game.offset, game.size, checksum=False)
+        volumes[index] = game.disc
         if game.cover:
             volumes[COVER_VOLUME | index] = BytesImage(game.cover)
     return volumes
