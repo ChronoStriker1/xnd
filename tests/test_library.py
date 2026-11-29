@@ -92,6 +92,37 @@ class LibraryTest(unittest.TestCase):
             names = [p.name for p in library.image_files([a, b])]
             self.assertEqual(names, ["alpha.XISO", "Zeta.zar"])
 
+    def lookup(self, files, xbe_regions):
+        with tempfile.TemporaryDirectory() as cache:
+            for name, body in files.items():
+                path = Path(cache) / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(body)
+            metadata = library.Metadata(cache, offline=True)
+            return metadata.lookup(0x53450036, "OutRun2", xbe_regions)[0]
+
+    OUTRUN_XDB = """{"name": "OutRun 2", "releases": [{"region": "Europe"}, {"region": "USA"}, {"region": "Japan"}]}"""
+    OUTRUN_GAMEDB = """{"SE-054": {"region": "NTSC-U", "release_date": "2004-06-25", "title": "OutRun 2"}}"""
+    OUTRUN_IGDB = """[{"name": "OutRun 2", "release_dates": [
+        {"platform": 11, "region": 2, "date": 1088121600},
+        {"platform": 11, "region": 5, "date": 1103155200},
+        {"platform": 6, "region": 5, "date": 1}]}]"""
+
+    def test_region_comes_from_the_disc_not_the_first_database_release(self):
+        info = self.lookup({"SE-054/xdb.json": self.OUTRUN_XDB, "gamedb-xbox.json": self.OUTRUN_GAMEDB,
+                            "SE-054/igdb-v3.json": self.OUTRUN_IGDB}, 2)
+        self.assertEqual((info.title, info.region, info.release_date), ("OutRun 2", "Japan", "2004-12-16"))
+
+    def test_other_region_dates_are_not_used(self):
+        info = self.lookup({"SE-054/xdb.json": self.OUTRUN_XDB, "gamedb-xbox.json": self.OUTRUN_GAMEDB}, 2)
+        self.assertEqual((info.region, info.release_date), ("Japan", ""))
+
+    def test_multi_region_disc_falls_back_to_single_database_region(self):
+        xdb = """{"name": "Touge R", "releases": [{"region": "Japan"}]}"""
+        gamedb = """{"SE-054": {"region": "NTSC-J", "release_date": "2002-12-12"}}"""
+        info = self.lookup({"SE-054/xdb.json": xdb, "gamedb-xbox.json": gamedb}, 7)
+        self.assertEqual((info.region, info.release_date), ("Japan", "2002-12-12"))
+
     def test_text_never_splits_utf8(self):
         self.assertEqual(library.text("峠R", 4), "峠".encode())
 
