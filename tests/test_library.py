@@ -103,15 +103,27 @@ class LibraryTest(unittest.TestCase):
 
     OUTRUN_XDB = """{"name": "OutRun 2", "releases": [{"region": "Europe"}, {"region": "USA"}, {"region": "Japan"}]}"""
     OUTRUN_GAMEDB = """{"SE-054": {"region": "NTSC-U", "release_date": "2004-06-25", "title": "OutRun 2"}}"""
-    OUTRUN_IGDB = """[{"name": "OutRun 2", "release_dates": [
+    OUTRUN_IGDB = """[{"name": "OutRun 2", "cover": {"image_id": "us"},
+        "game_localizations": [{"region": 3, "cover": {"image_id": "jp"}}, {"region": 4, "cover": {"image_id": "eu"}}],
+        "involved_companies": [{"company": {"name": "Microsoft Game Studios"}, "publisher": true},
+                               {"company": {"name": "Sega"}, "publisher": true},
+                               {"company": {"name": "Sega AM2"}, "developer": true}],
+        "release_dates": [
         {"platform": 11, "region": 2, "date": 1088121600},
         {"platform": 11, "region": 5, "date": 1103155200},
         {"platform": 6, "region": 5, "date": 1}]}]"""
 
     def test_region_comes_from_the_disc_not_the_first_database_release(self):
         info = self.lookup({"SE-054/xdb.json": self.OUTRUN_XDB, "gamedb-xbox.json": self.OUTRUN_GAMEDB,
-                            "SE-054/igdb-v3.json": self.OUTRUN_IGDB}, 2)
+                            "SE-054/igdb-v4.json": self.OUTRUN_IGDB}, 2)
         self.assertEqual((info.title, info.region, info.release_date), ("OutRun 2", "Japan", "2004-12-16"))
+        self.assertEqual((info.developer, info.publisher), ("Sega AM2", "Microsoft Game Studios, Sega"))
+
+    def test_cover_follows_the_disc_region(self):
+        import json
+        game = json.loads(self.OUTRUN_IGDB)[0]
+        self.assertEqual([library.igdb_cover(game, r) for r in ("Japan", "Europe", "North America", "")],
+                         ["jp", "eu", "us", "us"])
 
     def test_other_region_dates_are_not_used(self):
         info = self.lookup({"SE-054/xdb.json": self.OUTRUN_XDB, "gamedb-xbox.json": self.OUTRUN_GAMEDB}, 2)

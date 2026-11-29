@@ -28,6 +28,7 @@ REGION_ALIASES = {"usa": "North America", "ntsc-u": "North America", "north amer
                   "japan": "Japan", "ntsc-j": "Japan", "europe": "Europe", "pal": "Europe"}
 IGDB_REGIONS = {"Europe": 1, "North America": 2, "Japan": 5}
 IGDB_WORLDWIDE = 8
+IGDB_LOCALIZATION_REGIONS = {"Japan": 3, "Europe": 4}
 
 
 @dataclass
@@ -215,13 +216,14 @@ class Metadata:
         return self._igdb_token
 
     def igdb(self, serial, name):
-        target = self.cache / serial / "igdb-v3.json"
+        target = self.cache / serial / "igdb-v4.json"
         if not target.exists() and (not self.igdb_credentials or self.offline):
             return None
         escaped = name.replace("\\", "").replace('"', "")
         query = (f'search "{escaped}"; where platforms = ({IGDB_XBOX_PLATFORM}); limit 1; '
                  "fields name,summary,first_release_date,genres.name,cover.image_id,"
                  "release_dates.date,release_dates.platform,release_dates.region,release_dates.release_region,"
+                 "game_localizations.region,game_localizations.cover.image_id,"
                  "involved_companies.company.name,involved_companies.developer,involved_companies.publisher;")
         try:
             headers = {} if target.exists() else {
@@ -263,20 +265,18 @@ class Metadata:
         if igdb:
             info.summary = igdb.get("summary", "")
             info.genre = ", ".join(g["name"] for g in igdb.get("genres", []))
-            for company in igdb.get("involved_companies", []):
-                if company.get("developer") and not info.developer:
-                    info.developer = company["company"]["name"]
-                if company.get("publisher") and not info.publisher:
-                    info.publisher = company["company"]["name"]
+            companies = igdb.get("involved_companies", [])
+            info.developer = ", ".join(c["company"]["name"] for c in companies if c.get("developer"))
+            info.publisher = ", ".join(c["company"]["name"] for c in companies if c.get("publisher"))
             regional = igdb_release_date(igdb, info.region)
             if regional:
                 info.release_date = regional
             elif not info.release_date and igdb.get("first_release_date"):
                 info.release_date = time.strftime("%Y-%m-%d", time.gmtime(igdb["first_release_date"]))
-            if igdb.get("cover", {}).get("image_id"):
-                image_id = igdb["cover"]["image_id"]
+            image_id = igdb_cover(igdb, info.region)
+            if image_id:
                 cover = self.fetch(f"https://images.igdb.com/igdb/image/upload/t_cover_big/{image_id}.jpg",
-                                   folder / "igdb-cover.jpg") or cover
+                                   folder / f"igdb-cover-{image_id}.jpg") or cover
             info.sources.append("igdb")
 
         return info, cover
@@ -290,6 +290,15 @@ def disc_region(mask):
     """The region an XBE is locked to, or "" when it allows several (common in patched or multi-region discs)."""
     names = [name for bit, name in REGION_NAMES.items() if mask & bit]
     return names[0] if len(names) == 1 else ""
+
+
+def igdb_cover(game, region):
+    """The cover for the disc's region when IGDB has a localization for it, otherwise the main cover."""
+    wanted = IGDB_LOCALIZATION_REGIONS.get(region)
+    for localization in game.get("game_localizations", []):
+        if wanted and localization.get("region") == wanted and localization.get("cover", {}).get("image_id"):
+            return localization["cover"]["image_id"]
+    return game.get("cover", {}).get("image_id")
 
 
 def igdb_release_date(game, region):
