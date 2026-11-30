@@ -81,7 +81,7 @@ enum {
 #define NV_RX_ERROR_MASK 0x1F80
 #define NV_RX_AVAIL (1 << 15)
 
-#define RX_COUNT 64
+#define RX_COUNT 48
 #define TX_COUNT 4
 #define BUF_LEN 2048
 
@@ -965,6 +965,15 @@ static void process_read(PIRP irp)
     }
     KeSetPriorityThread(thread, priority);
     if (verbose || !NT_SUCCESS(status)) {
+        if (!verbose) {
+            trace("read: flags", irp->Flags);
+            trace("read: offset", (uint32_t)offset);
+            trace("read: length", length);
+            trace("read: stack flags", s->Flags);
+            trace("read: user buffer", (uint32_t)irp->UserBuffer);
+            trace("read: buffer offset", s->Parameters.Read.BufferOffset);
+            trace("read: segment array", (uint32_t)irp->SegmentArray);
+        }
         trace("read: status", (uint32_t)status);
     }
     unlock();

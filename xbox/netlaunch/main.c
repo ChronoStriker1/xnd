@@ -166,13 +166,17 @@ static void write_jmp(uint32_t at, uint32_t target)
     KfLowerIrql(irql);
 }
 
+static uint8_t *g_prealloc;
+
 static netdisk_t *load_module(void)
 {
-    uint8_t *base = MmAllocateContiguousMemoryEx(NETDISK_IMAGE_SIZE, 0, 0x03FFFFFF, 0, PAGE_READWRITE);
+    uint8_t *base = g_prealloc;
+    g_prealloc = NULL;
     if (!base) {
-        say("contiguous allocation of %u bytes failed\n", NETDISK_IMAGE_SIZE);
+        base = MmAllocateContiguousMemoryEx(NETDISK_IMAGE_SIZE, 0, 0x03FFFFFF, 0, PAGE_READWRITE);
     }
     if (!base) {
+        say("contiguous allocation of %u bytes failed\n", NETDISK_IMAGE_SIZE);
         return NULL;
     }
     MmPersistContiguousMemory(base, NETDISK_IMAGE_SIZE, TRUE);
@@ -246,6 +250,10 @@ static netdisk_t *install(void)
     netdisk_t *m;
     bool reuse = old && old->abi == NETDISK_ABI && old->build_id == NETDISK_BUILD_ID;
     if (reuse) {
+        if (g_prealloc) {
+            MmFreeContiguousMemory(g_prealloc);
+            g_prealloc = NULL;
+        }
         say("reusing resident module at %08x (boots %u)\n", old->image_base, old->stats.boots);
         m = old;
     } else {
@@ -463,6 +471,11 @@ static bool attach_netdisk(void)
 
 int main(void)
 {
+    // Reserve resident module RAM before XVideoSetMode allocates the 1.2 MiB framebuffer
+    // at the top of 64 MiB RAM, keeping netdisk above 0x03F00000 where titles with fixed
+    // physical allocations (e.g. Burnout 2 at 0x03880000..0x03EFFFFF) do not collide.
+    g_prealloc = MmAllocateContiguousMemoryEx(NETDISK_IMAGE_SIZE, 0, 0x03FFFFFF, 0, PAGE_READWRITE);
+
     XVideoSetMode(640, 480, 32, REFRESH_DEFAULT);
     say("XND netlaunch, tick %u\n", KeTickCount);
 
