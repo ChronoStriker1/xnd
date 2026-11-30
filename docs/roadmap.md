@@ -4,9 +4,9 @@ The first result is a real softmodded Xbox reading remote disc sectors after a t
 
 ## Current state
 
-Stages 1 to 4 pass on the development console (kernel 5838, NKP-V11_U04, 64 MiB). Two retail games booted and played from images served over UDP by `host/nlserve.py`. See `docs/results/2026-11-29-network-games.md`. Stage 5 (failure and lifecycle checks) has not started, and returning to the dashboard after a network game needs a retest.
+Stages 1 to 4 pass on the development console (kernel 5838, NKP-V11_U04, 64 MiB). All seven test images (including XDK 5849 / Xbox Live-aware titles OutRun 2 and Metal Wolf Chaos) boot and run from `.zar` images served over UDP by `host/nlserve.py`, with in-game reset returning cleanly to the dashboard. See `docs/results/2026-11-29-network-games.md` and `docs/results/2026-11-30-failures-and-picker.md`.
 
-The working design: `xbox/netlaunch` loads `xbox/netdisk` into persistent memory, chains it into NKPatcher's CD-ROM creation hook, and attaches `\Device\NetDisk0` as NKPatcher's image slice. The module drives the NIC by polling, with no interrupts or threads, and speaks NLU1 (`docs/protocol.md`).
+The working design: `xbox/netlaunch` loads `xbox/netdisk` into persistent memory, chains it into NKPatcher's CD-ROM creation hook, and attaches `\Device\NetDisk0` as NKPatcher's image slice. The module serves read IRPs asynchronously from a kernel worker thread driving the NIC by polling (speaking NLU2), keeps XDK 5849+ titles from lowering `CS.limit` below the resident module, and reports the Ethernet cable as unplugged to title `XNet` stacks while `netdisk` owns the NIC.
 
 ## 1. Establish a reproducible local-disc baseline
 

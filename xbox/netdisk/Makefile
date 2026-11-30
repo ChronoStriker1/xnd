@@ -10,7 +10,7 @@ $(OUT)/netdisk.dll: $(OUT)/module.obj
 
 $(OUT)/module.obj: module.c netdisk.h
 	@mkdir -p $(OUT)
-	$(NXDK_DIR)/bin/nxdk-cc -O2 -Wall -Wextra -Wno-initializer-overrides -fno-stack-protector -c -o $@ module.c
+	$(NXDK_DIR)/bin/nxdk-cc -O2 -Wall -Wextra -Wno-initializer-overrides -fno-stack-protector -mgeneral-regs-only -c -o $@ module.c
 
 .PHONY: clean
 clean:

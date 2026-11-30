@@ -129,6 +129,7 @@ _Static_assert(__builtin_offsetof(stack_location_t, DeviceObject) == 20, "IO_STA
 #define MJ_CLEANUP 0x0d
 #define IRP_FLAG_SCATTER_GATHER 0x400
 #define STACK_FLAG_FROM_CACHE 0x80
+#define SL_PENDING_RETURNED_FLAG 0x01
 #define FILE_NETWORK_OPEN_INFORMATION_CLASS 34
 #define FILE_STANDARD_INFORMATION_CLASS 5
 #define FILE_POSITION_INFORMATION_CLASS 14
@@ -192,6 +193,8 @@ static uint8_t g_tx_buffers[TX_COUNT][BUF_LEN] __attribute__((aligned(4096)));
 static uint32_t g_rx_head;
 static uint32_t g_tx_next;
 static uint32_t g_request_id;
+static DWORD g_link;
+static bool g_phy_allowed;
 static bool g_server_mac_known;
 static KEVENT g_lock;
 static PDEVICE_OBJECT g_device;
@@ -315,13 +318,14 @@ static void rx_give(uint32_t index)
 
 static bool nic_init(void)
 {
+    bool phy = g_phy_allowed || !(g_link & XNET_ETHERNET_LINK_ACTIVE);
     REG(NvRegIrqMask) = 0;
     REG(NvRegMIIMask) = 0;
     REG(NvRegIrqStatus) = REG(NvRegIrqStatus);
     REG(NvRegMIIStatus) = REG(NvRegMIIStatus);
     trace("nic: irq masked, tick", KeTickCount);
     ULONG type;
-    if (!NT_SUCCESS(ExQueryNonVolatileSetting(XC_FACTORY_ETHERNET_ADDR, &type, netdisk.client_mac, 6, NULL))) {
+    if (phy && !NT_SUCCESS(ExQueryNonVolatileSetting(XC_FACTORY_ETHERNET_ADDR, &type, netdisk.client_mac, 6, NULL))) {
         return false;
     }
     trace("nic: mac read, stopping", REG(NvRegTxRxControl));
@@ -373,16 +377,17 @@ static bool nic_init(void)
     REG(NvRegMIISpeed) = NVREG_MIISPEED_BIT8 | NVREG_MIIDELAY;
     REG(NvRegMIIMask) = 0;
     stall_us(50);
-    trace("nic: phy init", 0);
-    NTSTATUS phy = PhyInitialize(FALSE, NULL);
-    trace("nic: phy status", (uint32_t)phy);
-    if (phy != STATUS_SUCCESS) {
-        return false;
+    if (phy) {
+        NTSTATUS status = PhyInitialize(FALSE, NULL);
+        trace("nic: phy status", (uint32_t)status);
+        if (status != STATUS_SUCCESS) {
+            return false;
+        }
     }
     REG(NvRegAdapterControl) |= NVREG_ADAPTCTL_RUNNING;
     stall_us(50);
-
-    DWORD link = PhyGetLinkState(FALSE);
+    DWORD link = phy ? PhyGetLinkState(FALSE) : g_link;
+    g_link = link;
     uint32_t speed = (link & XNET_ETHERNET_LINK_10MBPS) ? NVREG_LINKSPEED_10MBPS : NVREG_LINKSPEED_100MBPS;
     if (link & XNET_ETHERNET_LINK_FULL_DUPLEX) {
         REG(NvRegDuplexMode) &= NVREG_DUPLEX_MODE_FDMASK;
@@ -395,7 +400,9 @@ static bool nic_init(void)
     REG(NvRegReceiverControl) |= NVREG_RCVCTL_START;
     REG(NvRegTxRxControl) = NVREG_TXRXCTL_KICK | NVREG_TXRXCTL_GET;
     netdisk.stats.nic_inits++;
-    g_server_mac_known = false;
+    if (phy) {
+        g_server_mac_known = false;
+    }
     trace("nic: running, link", link);
     return true;
 }
@@ -535,12 +542,84 @@ static bool store_page(uint8_t *destination, const uint8_t *data, uint32_t lengt
         trace("store: unmapped destination", (uint32_t)destination);
         return false;
     }
-    uint32_t flags, cr0;
-    __asm__ volatile("pushfl; popl %0; cli; movl %%cr0, %1" : "=r"(flags), "=r"(cr0));
-    __asm__ volatile("movl %0, %%cr0" ::"r"(cr0 & ~0x10000u));
-    memcpy(destination, data, length);
-    __asm__ volatile("movl %0, %%cr0; pushl %1; popfl" ::"r"(cr0), "r"(flags) : "memory", "cc");
+    uint32_t physical = MmGetPhysicalAddress(destination);
+    uint8_t *alias = MmMapIoSpace(physical & ~0xFFFu, 4096, PAGE_READWRITE);
+    if (!alias) {
+        trace("store: no mapping for page", physical);
+        return false;
+    }
+    memcpy(alias + (physical & 0xFFFu), data, length);
+    MmUnmapIoSpace(alias, 4096);
     return true;
+}
+
+#define KERNEL_BASE 0x80010000u
+#define ORDINAL_PHY_GET_LINK_STATE 252
+#define ORDINAL_PHY_INITIALIZE 253
+
+static bool g_hooked;
+
+static uint32_t *export_slot(uint32_t ordinal)
+{
+    const uint8_t *k = (const uint8_t *)KERNEL_BASE;
+    uint32_t pe = *(const uint32_t *)(k + 0x3C);
+    uint32_t dir = *(const uint32_t *)(k + pe + 24 + 96);
+    const uint32_t *e = (const uint32_t *)(k + dir);
+    return (uint32_t *)(k + e[7]) + (ordinal - e[4]);
+}
+
+static void set_export(uint32_t ordinal, void *target)
+{
+    uint32_t rva = (uint32_t)target - KERNEL_BASE;
+    store_page((uint8_t *)export_slot(ordinal), (const uint8_t *)&rva, sizeof rva);
+    __asm__ volatile("wbinvd" ::: "memory");
+}
+
+// XDK 5849+ XAPILIB lowers the GDT CS segment limit to the kernel's INIT section
+// address on startup, which faults resident code allocated above the kernel.
+// Renaming the already-discarded INIT section header skips that limit check.
+static void patch_kernel_init_section(bool hide)
+{
+    uint8_t *k = (uint8_t *)KERNEL_BASE;
+    uint32_t pe = *(const uint32_t *)(k + 0x3C);
+    uint16_t sections = *(const uint16_t *)(k + pe + 6);
+    uint16_t opt_size = *(const uint16_t *)(k + pe + 20);
+    if (!sections) {
+        return;
+    }
+    uint8_t *last = k + pe + 24 + opt_size + (uint32_t)(sections - 1) * 40;
+    uint32_t expect = hide ? 0x54494E49u : 0x58494E49u; /* "INIT" vs "INIX" */
+    uint32_t value = hide ? 0x58494E49u : 0x54494E49u;
+    if (*(const uint32_t *)last == expect) {
+        store_page(last, (const uint8_t *)&value, sizeof value);
+        __asm__ volatile("wbinvd" ::: "memory");
+    }
+}
+
+// Report the Ethernet cable as unplugged to titles so XNet skips DHCP and Live
+// traffic while netdisk owns the NIC for disc reads.
+static NTSTATUS NTAPI hook_phy_initialize(BOOLEAN force_reset, PVOID parameter)
+{
+    (void)force_reset;
+    (void)parameter;
+    return STATUS_SUCCESS;
+}
+
+static DWORD NTAPI hook_phy_get_link_state(BOOLEAN update)
+{
+    (void)update;
+    return 0;
+}
+
+static void hook_title_compat(bool enable)
+{
+    patch_kernel_init_section(enable);
+    if (enable == g_hooked) {
+        return;
+    }
+    set_export(ORDINAL_PHY_INITIALIZE, enable ? (void *)hook_phy_initialize : (void *)PhyInitialize);
+    set_export(ORDINAL_PHY_GET_LINK_STATE, enable ? (void *)hook_phy_get_link_state : (void *)PhyGetLinkState);
+    g_hooked = enable;
 }
 
 static bool transfer_store(transfer_t *t, uint32_t at, const uint8_t *data, uint32_t length)
@@ -722,6 +801,21 @@ static int32_t transfer_run(transfer_t *t, uint32_t op, uint64_t offset)
     }
 }
 
+static void release_nic(void)
+{
+    if (!nic_is_ours()) {
+        return;
+    }
+    nic_stop();
+    REG(NvRegLinkSpeed) = 0;
+    REG(NvRegTxRingPhysAddr) = 0;
+    REG(NvRegRxRingPhysAddr) = 0;
+    REG(NvRegTransmitterStatus) = REG(NvRegTransmitterStatus);
+    REG(NvRegReceiverStatus) = REG(NvRegReceiverStatus);
+    REG(NvRegIrqStatus) = REG(NvRegIrqStatus);
+    REG(NvRegMIIStatus) = REG(NvRegMIIStatus);
+}
+
 static int32_t read_into(uint32_t volume, uint64_t offset, uint32_t length, uint8_t *linear, PFILE_SEGMENT_ELEMENT segments,
                          uint32_t timeout_ms)
 {
@@ -811,16 +905,16 @@ static NTSTATUS NTAPI nd_dispatch_invalid(PDEVICE_OBJECT device, PIRP irp)
     return complete(irp, STATUS_INVALID_DEVICE_REQUEST, 0);
 }
 
-static NTSTATUS NTAPI nd_dispatch_read(PDEVICE_OBJECT device, PIRP irp)
+static void process_read(PIRP irp)
 {
-    (void)device;
     stack_location_t *s = current_stack(irp);
     netdisk.stats.last_irp_flags = irp->Flags;
     memcpy(netdisk.stats.last_stack, s, sizeof netdisk.stats.last_stack);
     uint32_t length = s->Parameters.Read.Length;
     uint64_t offset = (uint64_t)s->Parameters.Read.ByteOffsetHigh << 32 | s->Parameters.Read.ByteOffsetLow;
     if (length == 0) {
-        return complete(irp, STATUS_SUCCESS, 0);
+        complete(irp, STATUS_SUCCESS, 0);
+        return;
     }
     uint8_t *linear = NULL;
     PFILE_SEGMENT_ELEMENT segments = NULL;
@@ -845,7 +939,8 @@ static NTSTATUS NTAPI nd_dispatch_read(PDEVICE_OBJECT device, PIRP irp)
     }
     if (!lock()) {
         trace("read: rejected at irql", KeGetCurrentIrql());
-        return complete(irp, ND_STATUS_INVALID_DEVICE_STATE, 0);
+        complete(irp, ND_STATUS_INVALID_DEVICE_STATE, 0);
+        return;
     }
     PKTHREAD thread = KeGetCurrentThread();
     KPRIORITY priority = KeSetPriorityThread(thread, HIGH_PRIORITY);
@@ -858,8 +953,63 @@ static NTSTATUS NTAPI nd_dispatch_read(PDEVICE_OBJECT device, PIRP irp)
         trace("read: status", (uint32_t)status);
     }
     unlock();
-    NTSTATUS result = complete(irp, status, NT_SUCCESS(status) ? length : 0);
-    return result;
+    complete(irp, status, NT_SUCCESS(status) ? length : 0);
+}
+
+static LIST_ENTRY g_queue;
+static KEVENT g_queue_event;
+static bool g_worker_running;
+
+static void NTAPI worker(PVOID context)
+{
+    (void)context;
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+    for (;;) {
+        KeWaitForSingleObject(&g_queue_event, Executive, KernelMode, FALSE, NULL);
+        for (;;) {
+            KIRQL irql = KeRaiseIrqlToDpcLevel();
+            PLIST_ENTRY entry = g_queue.Flink;
+            if (entry == &g_queue) {
+                KfLowerIrql(irql);
+                break;
+            }
+            g_queue.Flink = entry->Flink;
+            entry->Flink->Blink = &g_queue;
+            KfLowerIrql(irql);
+            process_read(CONTAINING_RECORD(entry, IRP, Tail.Overlay.ListEntry));
+        }
+    }
+}
+
+static NTSTATUS start_worker(void)
+{
+    if (g_worker_running) {
+        return STATUS_SUCCESS;
+    }
+    g_queue.Flink = g_queue.Blink = &g_queue;
+    KeInitializeEvent(&g_queue_event, SynchronizationEvent, FALSE);
+    HANDLE thread;
+    NTSTATUS status = PsCreateSystemThread(&thread, NULL, worker, NULL, FALSE);
+    if (NT_SUCCESS(status)) {
+        NtClose(thread);
+        g_worker_running = true;
+    }
+    return status;
+}
+
+static NTSTATUS NTAPI nd_dispatch_read(PDEVICE_OBJECT device, PIRP irp)
+{
+    (void)device;
+    current_stack(irp)->Control |= SL_PENDING_RETURNED_FLAG;
+    KIRQL irql = KeRaiseIrqlToDpcLevel();
+    PLIST_ENTRY entry = &irp->Tail.Overlay.ListEntry;
+    entry->Flink = &g_queue;
+    entry->Blink = g_queue.Blink;
+    g_queue.Blink->Flink = entry;
+    g_queue.Blink = entry;
+    KfLowerIrql(irql);
+    KeSetEvent(&g_queue_event, 0, FALSE);
+    return STATUS_PENDING;
 }
 
 static NTSTATUS NTAPI nd_dispatch_query(PDEVICE_OBJECT device, PIRP irp)
@@ -933,13 +1083,19 @@ static bool launching_disc(void)
 void __cdecl netdisk_boot(void)
 {
     netdisk.stats.boots++;
+    hook_title_compat(false);
     g_device = NULL;
+    g_worker_running = false;
     if (!netdisk.device_on_every_boot && !launching_disc()) {
         netdisk.stats.last_status = STATUS_SUCCESS;
         trace("boot: not a disc launch, no device", (uint32_t)LaunchDataPage);
         return;
     }
     netdisk.stats.last_status = create_device();
+    if (NT_SUCCESS(netdisk.stats.last_status)) {
+        netdisk.stats.last_status = start_worker();
+    }
+    hook_title_compat(true);
     g_debug_budget = 40;
     g_boot_reads = 0;
     trace("boot: device", (uint32_t)netdisk.stats.last_status);
@@ -951,6 +1107,9 @@ static int32_t nd_install(void)
 {
     trace("install: creating device", (uint32_t)g_device);
     NTSTATUS status = g_device ? STATUS_SUCCESS : create_device();
+    if (NT_SUCCESS(status)) {
+        status = start_worker();
+    }
     trace("install: device status", (uint32_t)status);
     if (!NT_SUCCESS(status)) {
         return status;
@@ -958,7 +1117,10 @@ static int32_t nd_install(void)
     if (!lock()) {
         return ND_STATUS_INVALID_DEVICE_STATE;
     }
-    if (!nic_init()) {
+    g_phy_allowed = true;
+    bool ok = nic_init();
+    g_phy_allowed = false;
+    if (!ok) {
         unlock();
         return ND_STATUS_DEVICE_NOT_CONNECTED;
     }
@@ -983,15 +1145,13 @@ static int32_t nd_uninstall(void)
     if (!lock()) {
         return ND_STATUS_INVALID_DEVICE_STATE;
     }
-    if (nic_is_ours()) {
-        nic_stop();
-        REG(NvRegTxRingPhysAddr) = 0;
-        REG(NvRegRxRingPhysAddr) = 0;
-    }
+    hook_title_compat(false);
+    release_nic();
     if (g_device) {
         IoDeleteDevice(g_device);
         g_device = NULL;
     }
+    unlock();
     return STATUS_SUCCESS;
 }
 
@@ -1027,11 +1187,6 @@ static void nd_quiesce(void)
     if (!lock()) {
         return;
     }
-    if (nic_is_ours()) {
-        nic_stop();
-        REG(NvRegTxRingPhysAddr) = 0;
-        REG(NvRegRxRingPhysAddr) = 0;
-        REG(NvRegIrqStatus) = REG(NvRegIrqStatus);
-    }
+    release_nic();
     unlock();
 }

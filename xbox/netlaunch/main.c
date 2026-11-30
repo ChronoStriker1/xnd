@@ -244,7 +244,8 @@ static netdisk_t *install(void)
         nkpatcher = link->next_boot_target;
     }
     netdisk_t *m;
-    if (old && old->abi == NETDISK_ABI && old->build_id == NETDISK_BUILD_ID) {
+    bool reuse = old && old->abi == NETDISK_ABI && old->build_id == NETDISK_BUILD_ID;
+    if (reuse) {
         say("reusing resident module at %08x (boots %u)\n", old->image_base, old->stats.boots);
         m = old;
     } else {
@@ -286,7 +287,7 @@ static netdisk_t *install(void)
         return NULL;
     }
     say("disk %llu bytes, crc32 %08x\n", m->disk_size, m->disk_crc32);
-    if (m != old) {
+    if (!reuse) {
         write_jmp(CDROM_CREATE_5838, (uint32_t)m->boot_stub);
     }
     say("boot hook installed, NKPatcher continues at %08x\n", nkpatcher);
