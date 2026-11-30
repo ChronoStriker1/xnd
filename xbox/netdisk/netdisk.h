@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 #define NETDISK_MAGIC 0x4B53444Eu
-#define NETDISK_ABI 6
+#define NETDISK_ABI 7
 #define NETDISK_DEVICE_NAME "\\Device\\NetDisk0"
 
 #define NLU2_MAGIC 0x32554C4Eu
@@ -12,6 +12,9 @@
 #define NLU2_OP_READ 2u
 #define NLU2_OP_LOG 3u
 #define NLU2_OP_SET_PATCH 4u
+#define NLU2_OP_DISCOVER 5u
+#define NETDISK_DISC_DHCP 1u
+#define NETDISK_DISC_SERVER 2u
 #define NLU2_MAX_READ 32768u
 #define NLU2_CHUNK 1024u
 #define NLU2_REQUEST_SIZE 28u
@@ -62,6 +65,11 @@ typedef struct {
     uint32_t last_query_length;
     uint32_t last_irp_flags;
     uint32_t last_stack[9];
+    uint32_t cache_hits;
+    uint32_t vnic_traps;
+    uint32_t vnic_tx_pkts;
+    uint32_t vnic_rx_pkts;
+    uint32_t vnic_rx_drops;
 } netdisk_stats_t;
 
 typedef struct {
@@ -81,6 +89,7 @@ typedef struct {
     uint32_t timeout_ms;
     uint32_t game_timeout_ms;
     uint32_t device_on_every_boot;
+    uint32_t vnic_disabled;
 
     uint32_t volume;
     uint64_t disk_size;
@@ -94,6 +103,8 @@ typedef struct {
     int32_t (*select)(uint32_t volume);
     int32_t (*set_patches)(uint32_t volume, uint32_t mask);
     int32_t (*info)(uint32_t volume, uint64_t *size_out);
+    int32_t (*discover)(uint32_t flags, uint32_t *out_ip, uint32_t *out_mask, uint32_t *out_gw, uint32_t *out_server,
+                        uint16_t *out_port);
     void (*quiesce)(void);
     void (*log)(const char *text, uint32_t value);
 

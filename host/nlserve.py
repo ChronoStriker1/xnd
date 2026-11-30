@@ -1,6 +1,7 @@
 """Serve read-only Xbox disc images over the NLR1 (TCP) and NLU2 (UDP) range protocols (docs/protocol.md)."""
 
 import argparse
+from collections import deque
 from functools import lru_cache
 import json
 import os
@@ -26,12 +27,125 @@ REQUEST = struct.Struct("<4sIIIQ")
 RESPONSE = struct.Struct("<4sIiI")
 INFO_PAYLOAD = struct.Struct("<QII")
 
-OP_INFO, OP_READ, OP_LOG, OP_SET_PATCH = 1, 2, 3, 4
+OP_INFO, OP_READ, OP_LOG, OP_SET_PATCH, OP_DISCOVER = 1, 2, 3, 4, 5
+DISCOVER_PAYLOAD = struct.Struct("<IIII")
 OK, BAD_REQUEST, OUT_OF_RANGE, IO_ERROR = 0, 1, 2, 3
 MAX_READ = 65536
 MAX_LOG = 4096
 SECTOR = 2048
 KIND_PATTERN, KIND_FILE = 0, 1
+
+
+class Telemetry:
+    """Thread-safe live console & transfer telemetry for the web UI."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.peer = ""
+        self.playing = False
+        self.volume = None
+        self.started_at = 0.0
+        self.last_seen = 0.0
+        self.reads = 0
+        self.bytes_served = 0
+        self.resends = 0
+        self.errors = 0
+        self.vnic = {"state": "idle", "traps": 0, "tx": 0, "rx": 0}
+        self._samples = deque(maxlen=512)
+        self._traces = deque(maxlen=40)
+
+    def _reset_session(self, volume, peer):
+        self.volume = volume
+        self.peer = peer
+        self.started_at = time.time()
+        self.reads = 0
+        self.bytes_served = 0
+        self.resends = 0
+        self.errors = 0
+        self.vnic = {"state": "idle", "traps": 0, "tx": 0, "rx": 0}
+        self._samples.clear()
+
+    def record_request(self, peer, op, volume, length, status):
+        now = time.time()
+        with self._lock:
+            self.peer = peer
+            self.last_seen = now
+            if op == OP_INFO and volume == CATALOG_VOLUME:
+                self.playing = False
+            elif volume < CHEATS_VOLUME and op in (OP_READ, OP_SET_PATCH):
+                if not self.playing or self.volume != volume:
+                    self._reset_session(volume, peer)
+                self.playing = True
+                if op == OP_READ and status == OK:
+                    self.reads += 1
+                    self.bytes_served += length
+                    self._samples.append((now, length))
+            if status != OK:
+                self.errors += 1
+                self._traces.append({"time": round(now, 2), "kind": "error", "peer": peer,
+                                     "text": f"op={op} vol={volume} status={status}"})
+
+    def record_trace(self, peer, text, value):
+        now = time.time()
+        with self._lock:
+            self.peer = peer
+            self.last_seen = now
+            if text.startswith("resend:"):
+                self.resends += 1
+            elif text == "vnic: disabled":
+                self.vnic["state"] = "disabled"
+            elif text == "vnic: active":
+                self.vnic["state"] = "active" if (value & 0xFF) else "idle"
+            elif text == "vnic: connected, traps":
+                self.vnic["state"] = "connected"
+                self.vnic["traps"] = value
+            elif text == "vnic: first tx":
+                self.vnic["tx"] = max(self.vnic["tx"], value)
+            elif text == "vnic: first rx":
+                self.vnic["rx"] = max(self.vnic["rx"], value)
+            elif text == "vnic: tx_rx":
+                self.vnic["tx"] = (value >> 16) & 0xFFFF
+                self.vnic["rx"] = value & 0xFFFF
+            self._traces.append({"time": round(now, 2), "kind": "trace", "peer": peer,
+                                 "text": text, "value": f"{value:08x}"})
+
+    def snapshot(self, games_by_vol=None):
+        now = time.time()
+        with self._lock:
+            cutoff = now - 3.0
+            while self._samples and self._samples[0][0] < cutoff:
+                self._samples.popleft()
+            window_bytes = sum(n for _, n in self._samples)
+            bps = int(window_bytes / 3.0) if self._samples else 0
+            game = games_by_vol.get(self.volume) if (games_by_vol and self.volume is not None) else None
+            active_game = None
+            if game is not None:
+                active_game = {
+                    "volume": game.volume,
+                    "title": game.info.title,
+                    "title_id": f"{game.title_id:08X}",
+                    "serial": game.serial,
+                    "file": game.path.name,
+                    "format": getattr(game, "format", "ISO"),
+                    "has_cover": bool(game.cover),
+                }
+            idle_sec = round(now - self.last_seen, 1) if self.last_seen else None
+            return {
+                "connected": bool(self.last_seen and (now - self.last_seen) < 30.0),
+                "playing": self.playing and bool(self.last_seen and (now - self.last_seen) < 120.0),
+                "peer": self.peer,
+                "idle_sec": idle_sec,
+                "started_at": self.started_at,
+                "volume": self.volume,
+                "game": active_game,
+                "reads": self.reads,
+                "bytes_served": self.bytes_served,
+                "resends": self.resends,
+                "errors": self.errors,
+                "bps": bps,
+                "vnic": dict(self.vnic),
+                "traces": list(self._traces)[-25:],
+            }
 
 
 @lru_cache(maxsize=4096)
@@ -187,6 +301,10 @@ def udp_replies(volumes, data, patch_handler=None):
     magic, op, request_id, length, offset, volume = UDP_REQUEST.unpack(data)
     if magic != UDP_MAGIC:
         return None
+    if op == OP_DISCOVER:
+        game_count = sum(1 for v in volumes if v < CHEATS_VOLUME)
+        body = DISCOVER_PAYLOAD.pack(2, game_count, 0, 0)
+        return [UDP_HEADER.pack(UDP_MAGIC, request_id, OK, 0, len(body)) + body]
     if op == OP_SET_PATCH:
         if patch_handler is None:
             image = volumes.get(volume)
@@ -251,10 +369,13 @@ def serve_udp(sock, volumes, log, trace, refresh=None, patch_handler=None, activ
 
 
 def serve_datagram(sock, data, peer, volumes, log, trace, refresh, patch_handler, activity):
+    telemetry = activity.get("telemetry") if isinstance(activity, dict) else None
     if len(data) > UDP_REQUEST.size and data[:4] == UDP_MAGIC and UDP_REQUEST.unpack_from(data)[1] == OP_LOG:
         value = UDP_REQUEST.unpack_from(data)[2]
-        log({"event": "xbox-trace", "peer": peer[0],
-             "text": data[UDP_REQUEST.size:].decode("utf-8", "replace"), "value": f"{value:08x}"})
+        text = data[UDP_REQUEST.size:].decode("utf-8", "replace")
+        if telemetry is not None:
+            telemetry.record_trace(peer[0], text, value)
+        log({"event": "xbox-trace", "peer": peer[0], "text": text, "value": f"{value:08x}"})
         return
     if len(data) == UDP_REQUEST.size and data[:4] == UDP_MAGIC:
         _, op, _, _, _, volume = UDP_REQUEST.unpack(data)
@@ -273,6 +394,8 @@ def serve_datagram(sock, data, peer, volumes, log, trace, refresh, patch_handler
     for reply in replies:
         sock.sendto(reply, peer)
     status = UDP_HEADER.unpack_from(replies[0])[2]
+    if telemetry is not None:
+        telemetry.record_request(peer[0], op, volume, length, status)
     if status != OK:
         log({"event": "udp-error", "peer": peer[0], "op": op, "id": request_id, "volume": volume,
              "offset": offset, "length": length, "status": status})
@@ -364,7 +487,7 @@ def make_library_controllers(folders, metadata, log, cheat_folders=(), min_refre
                 return None
             cache = getattr(metadata, "cache", None)
             library.assign_volumes(games, cache / "volumes.json" if cache else None)
-            new_vols = library_volumes(games, library.catalog(games), by_title)
+            new_vols = library_volumes(games, library.catalog(games, by_title), by_title)
             stale = [k for k in list(volumes.keys()) if k not in new_vols]
             volumes.update(new_vols)
             for k in stale:
@@ -372,6 +495,7 @@ def make_library_controllers(folders, metadata, log, cheat_folders=(), min_refre
             state["games"] = list(games)
             state["base_discs"] = {g.volume: g.disc for g in games}
             state["game_cheats"] = {g.volume: by_title.get(g.title_id, []) for g in games}
+            state["cheats_by_title"] = by_title
             state["patch_cache"] = {}
             state["sig"] = library_signature(folders, library.image_files, cheat_folders, overrides_path)
             state["last_check"] = time.monotonic()
@@ -413,6 +537,7 @@ def make_library_controllers(folders, metadata, log, cheat_folders=(), min_refre
         return disc
 
     load_into.get_games = lambda: list(state["games"])
+    load_into.get_cheats = lambda: dict(state.get("cheats_by_title", {}))
     return load_into, refresh, patch_handler
 
 
@@ -478,19 +603,25 @@ def main(argv=None):
     parser.add_argument("--igdb-credentials", type=Path,
                         help="file with an IGDB (Twitch) client ID and secret on separate lines")
     parser.add_argument("--offline", action="store_true", help="use only cached game information")
+    parser.add_argument("--zar-out", type=Path, help="writable output directory for web UI .iso -> .zar conversions")
     args = parser.parse_args(argv)
 
     with Server((args.bind, args.port), None, args.log, args.trace) as server:
         refresh = None
         patch_handler = None
         web_server = None
-        activity = {"playing": False}
+        telemetry = Telemetry()
+        activity = {"playing": False, "telemetry": telemetry}
         if args.library:
             import library
-            metadata = library.Metadata(args.metadata_cache or library.default_cache_dir(),
-                                        igdb_credentials(args.igdb_credentials), args.offline)
+            cache_dir = args.metadata_cache or library.default_cache_dir()
+            metadata = library.Metadata(cache_dir, igdb_credentials(args.igdb_credentials), args.offline)
+            cheat_write_dir = cache_dir / "cheats"
+            cheat_write_dir.mkdir(parents=True, exist_ok=True)
+            cheat_folders = list(args.cheats) + [cheat_write_dir]
+            zar_out_dir = args.zar_out or (cache_dir / "zar")
             load_into, sync_refresh, patch_handler = make_library_controllers(
-                args.library, metadata, server.log, args.cheats, min_refresh_interval=10.0, activity=activity)
+                args.library, metadata, server.log, cheat_folders, min_refresh_interval=10.0, activity=activity)
             refresh = make_async_refresher(sync_refresh, server.log)
             volumes = {}
             games = load_into(volumes)
@@ -500,7 +631,9 @@ def main(argv=None):
                 import webui
                 web_server = webui.start_web_server(
                     args.bind, args.web_port, load_into.get_games, metadata,
-                    lambda: load_into(volumes), activity=activity, log=server.log)
+                    lambda: load_into(volumes), activity=activity, log=server.log,
+                    telemetry=telemetry, get_cheats=load_into.get_cheats,
+                    cheat_write_dir=cheat_write_dir, zar_out_dir=zar_out_dir)
                 summary["web_port"] = web_server.server_address[1]
         else:
             server.image = FileImage(args.image) if args.image else PatternImage(args.pattern)
@@ -508,6 +641,7 @@ def main(argv=None):
             summary = {"size": server.image.size, "kind": server.image.kind, "crc32": f"{server.image.crc32:08x}"}
         udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         udp.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)
+        udp.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         udp.bind((args.bind, args.port))
         threading.Thread(
             target=serve_udp,

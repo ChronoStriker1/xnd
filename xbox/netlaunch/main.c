@@ -13,10 +13,23 @@
 #include "netdisk_blob.h"
 
 #define KERNEL_BASE 0x80010000u
-#define CDROM_CREATE_5838 0x80026919u
 #define IOCTL_VIRTUAL_CDROM_ATTACH 0x1EE7CD01
 #define LAUNCH_MAGIC 0x4E4C4C44u
 #define FILE_NETWORK_OPEN_INFORMATION_CLASS 34
+
+static uint32_t cdrom_create_for_kernel(USHORT build)
+{
+    switch (build) {
+    case 3944: return 0x80027743u;
+    case 4034: return 0x80027763u;
+    case 4817: return 0x800264E7u;
+    case 5101: return 0x80026515u;
+    case 5530:
+    case 5713:
+    case 5838: return 0x80026919u;
+    default: return 0;
+    }
+}
 
 typedef struct {
     uint32_t magic;
@@ -28,10 +41,12 @@ enum { MODE_TEST = 1, MODE_VERIFY = 2, MODE_LAUNCH = 3, MODE_MENU = 4, MODE_CRC 
 static char g_server[32];
 static char g_ip[32];
 static char g_netmask[32] = "255.255.255.0";
+static char g_gateway[32];
 static int g_port = 37100;
 static int g_mode = MODE_MENU;
 static uint32_t g_volume;
 static uint32_t g_read_timeout_s = 60;
+static uint32_t g_vnic_disabled;
 static uint64_t g_range_start, g_range_end;
 static char g_slice[260] = NETDISK_DEVICE_NAME;
 static bool g_relaunch_verify;
@@ -87,6 +102,10 @@ static void read_config(void)
             strncpy(g_ip, line + 3, sizeof g_ip - 1);
         } else if (strncmp(line, "netmask=", 8) == 0) {
             strncpy(g_netmask, line + 8, sizeof g_netmask - 1);
+        } else if (strncmp(line, "gateway=", 8) == 0) {
+            strncpy(g_gateway, line + 8, sizeof g_gateway - 1);
+        } else if (strncmp(line, "vnic=", 5) == 0) {
+            g_vnic_disabled = (strcmp(line + 5, "0") == 0 || strcmp(line + 5, "off") == 0 || strcmp(line + 5, "false") == 0) ? 1u : 0u;
         } else if (strncmp(line, "port=", 5) == 0) {
             g_port = atoi(line + 5);
         } else if (strcmp(line, "mode=test") == 0) {
@@ -211,17 +230,62 @@ static bool parse_ip(const char *text, uint32_t *out)
     return true;
 }
 
+static void format_ip(uint32_t ip, char *out, size_t n)
+{
+    snprintf(out, n, "%u.%u.%u.%u", ip & 0xFFu, (ip >> 8) & 0xFFu, (ip >> 16) & 0xFFu, (ip >> 24) & 0xFFu);
+}
+
 static bool configure_network(netdisk_t *m)
 {
-    if (!parse_ip(g_ip, &m->client_ip) || !parse_ip(g_netmask, &m->netmask) || !parse_ip(g_server, &m->server_ip)) {
-        say("netlaunch.txt needs ip=, server= and optionally netmask=\n");
+    uint32_t disc_flags = 0;
+    m->server_port = (uint16_t)g_port;
+    if (g_ip[0] == 0 || strcmp(g_ip, "auto") == 0 || strcmp(g_ip, "dhcp") == 0) {
+        disc_flags |= NETDISK_DISC_DHCP;
+    } else {
+        if (!parse_ip(g_ip, &m->client_ip) || !parse_ip(g_netmask, &m->netmask)) {
+            say("invalid ip= or netmask= in netlaunch.txt\n");
+            return false;
+        }
+        m->gateway = 0;
+        if (g_gateway[0] && !parse_ip(g_gateway, &m->gateway)) {
+            say("invalid gateway= in netlaunch.txt\n");
+            return false;
+        }
+    }
+    if (g_server[0] == 0 || strcmp(g_server, "auto") == 0) {
+        disc_flags |= NETDISK_DISC_SERVER;
+    } else if (!parse_ip(g_server, &m->server_ip)) {
+        say("invalid server= in netlaunch.txt\n");
         return false;
     }
-    m->server_port = (uint16_t)g_port;
-    say("console %s/%s, server %s:%d\n", g_ip, g_netmask, g_server, g_port);
-    if ((m->client_ip ^ m->server_ip) & m->netmask) {
-        say("the server must be on the console's subnet\n");
-        return false;
+    if (disc_flags) {
+        say("auto-configuring network (flags %x)...\n", disc_flags);
+        int32_t drc = m->discover(disc_flags, &m->client_ip, &m->netmask, &m->gateway, &m->server_ip, &m->server_port);
+        if (!NT_SUCCESS(drc)) {
+            say("auto-discovery failed: %08x\n", drc);
+            if (g_mode != MODE_MENU) {
+                return false;
+            }
+        }
+    }
+    if (m->client_ip) {
+        format_ip(m->client_ip, g_ip, sizeof g_ip);
+        format_ip(m->netmask, g_netmask, sizeof g_netmask);
+    }
+    if (m->server_ip) {
+        format_ip(m->server_ip, g_server, sizeof g_server);
+        g_port = m->server_port;
+    }
+    if (m->gateway) {
+        format_ip(m->gateway, g_gateway, sizeof g_gateway);
+    }
+    say("console %s/%s (gw %s), server %s:%d\n", g_ip[0] ? g_ip : "?", g_netmask,
+        g_gateway[0] ? g_gateway : "none", g_server[0] ? g_server : "?", g_port);
+    if (m->client_ip && m->server_ip && ((m->client_ip ^ m->server_ip) & m->netmask) && !m->gateway) {
+        say("cross-subnet server requires gateway= (or DHCP router)\n");
+        if (g_mode != MODE_MENU) {
+            return false;
+        }
     }
     return true;
 }
@@ -231,15 +295,18 @@ static void module_log(const char *text, uint32_t value)
     say("  %s %08x\n", text, value);
 }
 
+static uint32_t g_cdrom_create;
+
 static netdisk_t *install(void)
 {
-    if (XboxKrnlVersion.Build != 5838) {
+    g_cdrom_create = cdrom_create_for_kernel(XboxKrnlVersion.Build);
+    if (!g_cdrom_create) {
         say("kernel build %u is not supported yet\n", XboxKrnlVersion.Build);
         return NULL;
     }
-    uint32_t current = jmp_target(CDROM_CREATE_5838);
+    uint32_t current = jmp_target(g_cdrom_create);
     if (!current) {
-        say("NKPatcher's virtual DVD hook was not found\n");
+        say("NKPatcher's virtual DVD hook was not found at %08x (kernel %u)\n", g_cdrom_create, XboxKrnlVersion.Build);
         return NULL;
     }
     netdisk_t *old = find_module(current);
@@ -264,14 +331,14 @@ static netdisk_t *install(void)
                 say("old module uninstall failed: %08x\n", status);
                 return NULL;
             }
-            write_jmp(CDROM_CREATE_5838, nkpatcher);
+            write_jmp(g_cdrom_create, nkpatcher);
             void *base = (void *)old->image_base;
             MmPersistContiguousMemory(base, old->image_size, FALSE);
             MmFreeContiguousMemory(base);
         } else if (old) {
             say("unhooking resident module at %08x with ABI %u; its memory stays reserved until a cold boot\n",
                 old->image_base, old->abi);
-            write_jmp(CDROM_CREATE_5838, nkpatcher);
+            write_jmp(g_cdrom_create, nkpatcher);
         }
         m = load_module();
         if (!m) {
@@ -279,7 +346,7 @@ static netdisk_t *install(void)
             return NULL;
         }
         m->build_id = NETDISK_BUILD_ID;
-        say("module at %08x, %u bytes\n", m->image_base, m->image_size);
+        say("module at %08x, %u bytes (kernel %u)\n", m->image_base, m->image_size, XboxKrnlVersion.Build);
     }
     m->next_boot_target = nkpatcher;
     if (!configure_network(m)) {
@@ -287,8 +354,9 @@ static netdisk_t *install(void)
     }
     m->volume = g_mode == MODE_MENU ? NETDISK_CATALOG_VOLUME : g_volume;
     m->game_timeout_ms = g_read_timeout_s * 1000;
+    m->vnic_disabled = g_vnic_disabled;
     m->log = module_log;
-    int32_t status = m->install();
+    int32_t status = (m->client_ip && m->server_ip) ? m->install() : (int32_t)0xC000009D;
     m->log = NULL;
     if (!NT_SUCCESS(status)) {
         if (g_mode == MODE_MENU && (status == (int32_t)0xC00000B5 || status == (int32_t)0xC000009D)) {
@@ -300,10 +368,29 @@ static netdisk_t *install(void)
     }
     say("disk %llu bytes, crc32 %08x\n", m->disk_size, m->disk_crc32);
     if (!reuse) {
-        write_jmp(CDROM_CREATE_5838, (uint32_t)m->boot_stub);
+        write_jmp(g_cdrom_create, (uint32_t)m->boot_stub);
     }
     say("boot hook installed, NKPatcher continues at %08x\n", nkpatcher);
     return m;
+}
+
+static void unload_module_and_reboot(netdisk_t *m)
+{
+    say("unloading resident module at %08x...\n", m->image_base);
+    uint32_t next_target = m->next_boot_target;
+    void *base = (void *)m->image_base;
+    uint32_t size = m->image_size;
+    m->uninstall();
+    if (g_cdrom_create && next_target) {
+        write_jmp(g_cdrom_create, next_target);
+    }
+    MmPersistContiguousMemory(base, size, FALSE);
+    MmFreeContiguousMemory(base);
+    if (g_log) {
+        fclose(g_log);
+        g_log = NULL;
+    }
+    HalReturnToFirmware(HalQuickRebootRoutine);
 }
 
 static uint32_t xorshift(uint32_t *state)
@@ -452,6 +539,17 @@ static bool attach_netdisk(void)
         ANSI_STRING slice;
     } input = {.num_slices = 1};
     RtlInitAnsiString(&input.slice, g_slice);
+
+    // Work around NKPatcher cdromimagedrv testing EAX < 0 after calling VOID IoDeleteDevice(CdRom0):
+    // if CdRom0's reference count drops to 0, ExFreePool can leave a 0xD002xxxx kernel pool pointer
+    // in EAX and abort attach after unlinking CdRom0. Hold a temporary reference across the IOCTL.
+    ANSI_STRING cd0_name;
+    RtlInitAnsiString(&cd0_name, "\\Device\\CdRom0");
+    PVOID cd0_ref = NULL;
+    if (!NT_SUCCESS(ObReferenceObjectByName(&cd0_name, OBJ_CASE_INSENSITIVE, &IoDeviceObjectType, NULL, &cd0_ref))) {
+        cd0_ref = NULL;
+    }
+
     ANSI_STRING name;
     RtlInitAnsiString(&name, "\\Device\\CdRom1");
     OBJECT_ATTRIBUTES attributes;
@@ -464,6 +562,9 @@ static bool attach_netdisk(void)
         status = NtDeviceIoControlFile(handle, NULL, NULL, NULL, &io, IOCTL_VIRTUAL_CDROM_ATTACH, &input,
                                        sizeof input, NULL, 0);
         NtClose(handle);
+    }
+    if (cd0_ref) {
+        ObfDereferenceObject(cd0_ref);
     }
     say("attach %s: %08x\n", g_slice, status);
     return NT_SUCCESS(status);
@@ -488,7 +589,8 @@ int main(void)
     }
 
     if (incoming && incoming->mode == MODE_VERIFY) {
-        netdisk_t *m = find_module(jmp_target(CDROM_CREATE_5838));
+        uint32_t hook_addr = cdrom_create_for_kernel(XboxKrnlVersion.Build);
+        netdisk_t *m = hook_addr ? find_module(jmp_target(hook_addr)) : NULL;
         if (!m) {
             say("after relaunch: resident module not found\nRESULT FAIL\n");
             finish(60);
@@ -550,7 +652,11 @@ int main(void)
         char error[160];
         uint32_t volume = 0;
         uint32_t patch_mask = 0;
-        menu_choice_t choice = run_menu(m, g_server, &volume, &patch_mask, error, sizeof error);
+        uint32_t vnic_disabled = g_vnic_disabled;
+        menu_choice_t choice = run_menu(m, g_server, &volume, &patch_mask, &vnic_disabled, error, sizeof error);
+        if (choice == MENU_UNLOAD_DASHBOARD) {
+            unload_module_and_reboot(m);
+        }
         if (choice == MENU_DASHBOARD) {
             m->quiesce();
             HalReturnToFirmware(HalQuickRebootRoutine);
@@ -559,6 +665,7 @@ int main(void)
             say("%s\n", error);
             finish(30);
         }
+        m->vnic_disabled = vnic_disabled;
         int32_t status = m->set_patches(volume, patch_mask);
         if (!NT_SUCCESS(status) && patch_mask == 0) {
             status = m->select(volume);
@@ -567,7 +674,8 @@ int main(void)
             say("selecting volume %u (patches %08x) failed: %08x\n", volume, patch_mask, status);
             finish(30);
         }
-        say("volume %u, %llu bytes (patches %08x, mem ops %u)\n", volume, m->disk_size, patch_mask, m->cheat_count);
+        say("volume %u, %llu bytes (patches %08x, mem ops %u, vnic %s)\n", volume, m->disk_size, patch_mask,
+            m->cheat_count, m->vnic_disabled ? "shield" : "on");
     } else {
         m->cheat_count = 0;
     }

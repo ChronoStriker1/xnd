@@ -1,17 +1,24 @@
-"""Lightweight dependency-free Web UI and JSON API for XND game metadata search and overrides."""
+"""Lightweight dependency-free Web UI and JSON API for XND library, telemetry, cheats, and metadata."""
 
 import base64
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
+from pathlib import Path
+import re
 import struct
 import threading
+import time
 import urllib.error
 import urllib.parse
 
+import cheats as cheats_mod
 import library
 
-MAX_BODY_BYTES = 7 * 1024 * 1024  # allows up to 5 MiB base64-encoded cover + JSON fields
+MAX_BODY_BYTES = 7 * 1024 * 1024  # allows up to 5 MiB base64-encoded cover/patch + JSON fields
+TITLE_ID_RE = re.compile(r"^[0-9A-Fa-f]{8}$")
+SAFE_PATCH_RE = re.compile(r"^[A-Za-z0-9 _.-]{1,96}\.(ips|bps)$", re.IGNORECASE)
 
 
 def bgra_to_bmp(bgra, width=library.COVER_WIDTH, height=library.COVER_HEIGHT):
@@ -28,14 +35,22 @@ def bgra_to_bmp(bgra, width=library.COVER_WIDTH, height=library.COVER_HEIGHT):
     return header + bgra
 
 
-def game_to_dict(game, metadata):
+def game_to_dict(game, metadata, cheats_by_title=None):
     info = game.info
     override = metadata.override_for(game.serial, game.path.name) if metadata else {}
+    fmt = getattr(game, "format", "ISO")
+    cheat_list = cheats_by_title.get(game.title_id, []) if cheats_by_title else []
     return {
         "volume": game.volume,
         "title_id": f"{game.title_id:08X}",
         "serial": game.serial,
         "file": game.path.name,
+        "format": fmt,
+        "convertible": fmt == "ISO",
+        "disc_group": getattr(game, "disc_group", ""),
+        "disc_num": getattr(game, "disc_num", 0),
+        "disc_total": getattr(game, "disc_total", 0),
+        "cheat_count": len(cheat_list),
         "xbe_title": game.xbe_title,
         "size": game.size,
         "title": info.title,
@@ -51,17 +66,99 @@ def game_to_dict(game, metadata):
     }
 
 
+class _ConvertManager:
+    """Single-job background .iso -> .zar converter with verification."""
+
+    def __init__(self, zar_out_dir=None, reload_library=None, log=None):
+        self._lock = threading.Lock()
+        self.zar_out_dir = Path(zar_out_dir) if zar_out_dir else None
+        self.reload_library = reload_library
+        self.log = log
+        self._state = {
+            "running": False,
+            "volume": None,
+            "file": "",
+            "output": "",
+            "stage": "idle",
+            "verified": False,
+            "src_size": 0,
+            "dst_size": 0,
+            "error": "",
+            "finished_at": 0.0,
+        }
+
+    def snapshot(self):
+        with self._lock:
+            return dict(self._state)
+
+    def start(self, game):
+        if getattr(game, "format", "") != "ISO" or not game.path.is_file():
+            raise ValueError("only .iso/.xiso files can be converted to .zar")
+        with self._lock:
+            if self._state["running"]:
+                raise RuntimeError("a conversion job is already running")
+            if os.access(game.path.parent, os.W_OK):
+                out_path = game.path.with_suffix(".zar")
+            elif self.zar_out_dir is not None:
+                self.zar_out_dir.mkdir(parents=True, exist_ok=True)
+                out_path = self.zar_out_dir / (game.path.stem + ".zar")
+            else:
+                raise OSError("library directory is read-only and no --zar-out directory is configured")
+            self._state = {
+                "running": True,
+                "volume": game.volume,
+                "file": game.path.name,
+                "output": str(out_path),
+                "stage": "converting",
+                "verified": False,
+                "src_size": game.path.stat().st_size,
+                "dst_size": 0,
+                "error": "",
+                "finished_at": 0.0,
+            }
+
+        def worker():
+            try:
+                import zar_convert
+                zar_convert.convert(game.path, out_path, log=lambda msg: None)
+                with self._lock:
+                    self._state["stage"] = "verifying"
+                    self._state["dst_size"] = out_path.stat().st_size
+                files_ok = zar_convert.verify(game.path, out_path)
+                with self._lock:
+                    self._state["running"] = False
+                    self._state["stage"] = f"done ({files_ok} files verified)"
+                    self._state["verified"] = True
+                    self._state["finished_at"] = time.time()
+                if self.log:
+                    self.log({"event": "zar-converted", "source": game.path.name, "output": str(out_path),
+                              "files": files_ok, "dst_size": out_path.stat().st_size})
+                if self.reload_library:
+                    self.reload_library()
+            except Exception as exc:
+                with self._lock:
+                    self._state["running"] = False
+                    self._state["stage"] = "failed"
+                    self._state["error"] = str(exc)
+                    self._state["finished_at"] = time.time()
+                if self.log:
+                    self.log({"event": "zar-convert-error", "source": game.path.name, "error": str(exc)})
+
+        threading.Thread(target=worker, daemon=True).start()
+        return self.snapshot()
+
+
 HTML_PAGE = r"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>XND Library &amp; Metadata</title>
+<title>XND Console &amp; Library Manager</title>
 <style>
 :root{
   --bg:#0d1310;--panel:#141d18;--card:#19251e;--border:#26382d;
   --accent:#7ed321;--accent-dim:#4c8314;--text:#e6efe9;--muted:#8ea396;
-  --warn:#f5a623;--err:#e55353;
+  --warn:#f5a623;--err:#e55353;--blue:#4ea8de;
 }
 *{box-sizing:border-box}
 body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text)}
@@ -72,6 +169,7 @@ h1{margin:0;font-size:18px;letter-spacing:.4px;display:flex;align-items:center;g
 .pill{font-size:12px;padding:3px 8px;border-radius:999px;background:var(--card);border:1px solid var(--border);color:var(--muted)}
 .pill.live{border-color:var(--accent-dim);color:var(--accent)}
 .pill.warn{border-color:#705116;color:var(--warn)}
+.pill.blue{border-color:#265470;color:var(--blue)}
 .controls{display:flex;flex-wrap:wrap;gap:8px;margin-left:auto;align-items:center}
 input[type=text],input[type=search],textarea,select{
   background:#0f1713;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:7px 10px;font:inherit;font-size:14px}
@@ -84,11 +182,20 @@ button.primary:hover{filter:brightness(1.08)}
 button.danger{color:var(--err);border-color:#532626}
 button.danger:hover{background:#2a1414}
 button:disabled{opacity:.5;cursor:wait}
+.telemetry{margin:12px 18px 0;background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:10px 14px;display:flex;flex-direction:column;gap:8px}
+.tel-row{display:flex;flex-wrap:wrap;gap:12px;align-items:center;font-size:13px}
+.tel-stat{display:flex;flex-direction:column}
+.tel-stat small{font-size:10px;text-transform:uppercase;color:var(--muted);letter-spacing:.5px}
+.tel-stat strong{font-size:13px}
+.traces{background:#0a0f0c;border:1px solid var(--border);border-radius:6px;padding:8px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;max-height:150px;overflow:auto;display:none}
+.traces.open{display:block}
+.trace-line{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#b8c7be;line-height:1.45}
+.trace-line.err{color:var(--err)}
 .tabs{display:flex;gap:6px;padding:10px 18px 0;flex-wrap:wrap}
 .tab{padding:5px 11px;border-radius:999px;font-size:12px;background:var(--panel);border:1px solid var(--border);cursor:pointer;color:var(--muted)}
 .tab.active{background:var(--accent-dim);border-color:var(--accent);color:#fff}
 main{padding:14px 18px 40px}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:12px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(275px,1fr));gap:12px}
 .card{display:flex;gap:12px;background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:10px;
   cursor:pointer;transition:border-color .15s,transform .12s}
 .card:hover{border-color:var(--accent);transform:translateY(-1px)}
@@ -101,15 +208,20 @@ main{padding:14px 18px 40px}
 .badge{font-size:10px;padding:2px 6px;border-radius:4px;background:#0f1713;border:1px solid var(--border);color:var(--muted);text-transform:uppercase}
 .badge.ov{border-color:var(--accent-dim);color:var(--accent)}
 .badge.miss{border-color:#705116;color:var(--warn)}
+.badge.fmt{border-color:#265470;color:var(--blue)}
 .toast{position:fixed;bottom:16px;right:16px;z-index:50;background:var(--card);border:1px solid var(--accent);
   padding:10px 14px;border-radius:8px;font-size:13px;box-shadow:0 8px 24px rgba(0,0,0,.5);display:none}
 .modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.72);z-index:30;display:none;align-items:center;justify-content:center;padding:16px}
 .modal-bg.open{display:flex}
-.modal{background:var(--panel);border:1px solid var(--border);border-radius:12px;max-width:980px;width:100%;
+.modal{background:var(--panel);border:1px solid var(--border);border-radius:12px;max-width:1000px;width:100%;
   max-height:92vh;overflow:auto;display:flex;flex-direction:column}
-.modal-head{display:flex;align-items:center;gap:12px;padding:14px 18px;border-bottom:1px solid var(--border);position:sticky;top:0;background:var(--panel);z-index:2}
+.modal-head{display:flex;align-items:center;gap:10px;padding:14px 18px;border-bottom:1px solid var(--border);position:sticky;top:0;background:var(--panel);z-index:2;flex-wrap:wrap}
 .modal-head h2{margin:0;font-size:17px;flex:1}
+.modal-tabs{display:flex;gap:6px;padding:10px 18px 0;border-bottom:1px solid var(--border)}
+.mtab{padding:7px 14px;border:none;border-bottom:2px solid transparent;border-radius:0;background:transparent;color:var(--muted)}
+.mtab.active{color:var(--accent);border-bottom-color:var(--accent)}
 .modal-body{display:grid;grid-template-columns:1fr 1fr;gap:18px;padding:16px 18px}
+.modal-single{padding:16px 18px;display:none;flex-direction:column;gap:14px}
 @media(max-width:780px){.modal-body{grid-template-columns:1fr}}
 .section-title{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.7px;color:var(--accent);margin:0 0 10px}
 .search-row{display:flex;gap:8px;margin-bottom:8px}
@@ -126,26 +238,45 @@ main{padding:14px 18px 40px}
 .field.full{grid-column:1/-1}
 .field label{font-size:11px;color:var(--muted)}
 textarea{resize:vertical;min-height:84px}
+textarea.code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;min-height:170px}
 .cover-row{display:flex;gap:12px;align-items:center;margin-bottom:10px;background:var(--card);padding:10px;border-radius:8px;border:1px solid var(--border)}
 .cover-row img{width:72px;height:102px;object-fit:contain;background:#0a0f0c;border-radius:4px;border:1px solid var(--border)}
 .actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
 .note{font-size:12px;color:var(--muted)}
+.cheat-item{display:flex;align-items:center;gap:10px;background:var(--card);border:1px solid var(--border);border-radius:8px;padding:8px 10px}
 </style>
 </head>
 <body>
 <header>
-  <h1><span class="logo">XND</span> Metadata Manager</h1>
+  <h1><span class="logo">XND</span> Library &amp; Console</h1>
   <span id="countPill" class="pill">Loading…</span>
   <span id="statePill" class="pill">…</span>
+  <span id="convertPill" class="pill blue" style="display:none"></span>
   <div class="controls">
     <input id="filterInput" type="search" placeholder="Filter title, serial, filename…" style="width:240px">
     <button id="rescanBtn" onclick="rescanLibrary()">Rescan Library</button>
   </div>
 </header>
+
+<section class="telemetry" id="telemetryBox">
+  <div class="tel-row">
+    <span id="telStatus" class="pill">Console: Idle</span>
+    <div class="tel-stat"><small>Active Game</small><strong id="telGame">—</strong></div>
+    <div class="tel-stat"><small>Streamed</small><strong id="telReads">0 reads / 0 MB</strong></div>
+    <div class="tel-stat"><small>Throughput</small><strong id="telRate">0.0 MB/s</strong></div>
+    <div class="tel-stat"><small>Virtual NIC</small><strong id="telVnic">idle</strong></div>
+    <div class="tel-stat"><small>Resends / Err</small><strong id="telErr">0 / 0</strong></div>
+    <button style="margin-left:auto" onclick="toggleTraces()">Live Traces</button>
+  </div>
+  <div class="traces" id="traceBox"></div>
+</section>
+
 <div class="tabs" id="tabs">
   <button class="tab active" data-mode="all">All</button>
   <button class="tab" data-mode="no-igdb">No IGDB Match</button>
   <button class="tab" data-mode="no-cover">Missing Cover</button>
+  <button class="tab" data-mode="cheats">Has Cheats</button>
+  <button class="tab" data-mode="multidisc">Multi-Disc</button>
   <button class="tab" data-mode="dupes">Shared Title ID</button>
   <button class="tab" data-mode="overridden">Overridden</button>
 </div>
@@ -156,9 +287,15 @@ textarea{resize:vertical;min-height:84px}
     <div class="modal-head">
       <h2 id="mTitle">Edit Game</h2>
       <span id="mSerial" class="pill"></span>
+      <span id="mFormat" class="pill blue"></span>
+      <button id="convertBtn" style="display:none" onclick="startConvert()">Convert ISO → ZAR</button>
       <button onclick="closeModal()">Close</button>
     </div>
-    <div class="modal-body">
+    <div class="modal-tabs">
+      <button class="mtab active" id="mtabMeta" onclick="setModalTab('meta')">Metadata &amp; IGDB</button>
+      <button class="mtab" id="mtabCheats" onclick="setModalTab('cheats')">Cheats &amp; Patches</button>
+    </div>
+    <div class="modal-body" id="paneMeta">
       <div>
         <div class="section-title">Search IGDB</div>
         <div class="search-row">
@@ -204,6 +341,29 @@ textarea{resize:vertical;min-height:84px}
         <p class="note" style="margin-top:8px">Overrides are keyed by filename, so multi-disc collections sharing a Title ID can each have their own title and cover.</p>
       </div>
     </div>
+
+    <div class="modal-single" id="paneCheats">
+      <div>
+        <div class="section-title">Loaded Cheats &amp; Patches</div>
+        <div id="cheatList" style="display:flex;flex-direction:column;gap:6px"></div>
+      </div>
+      <div>
+        <div class="section-title">Upload .IPS / .BPS XBE Patch</div>
+        <div class="search-row">
+          <input id="fPatchFile" type="file" accept=".ips,.bps">
+          <button class="primary" onclick="uploadPatch()">Upload Patch</button>
+        </div>
+        <div id="uploadedPatches" class="note"></div>
+      </div>
+      <div>
+        <div class="section-title">JSON Cheat Pack (<span id="cheatJsonName"></span>)</div>
+        <textarea id="fCheatJson" class="code" style="width:100%" placeholder='{"title_id":"53450036","cheats":[{"name":"Widescreen","xbe_patches":[{"find":"39 8E E3 3F","replace":"AB AA AA 3F"}]}]}'></textarea>
+        <div class="actions">
+          <button class="primary" onclick="saveCheatJson()">Save JSON Cheats</button>
+          <button class="danger" onclick="deleteCheatJson()">Delete JSON Pack</button>
+        </div>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -216,7 +376,7 @@ let FILTER_MODE = 'all';
 let CURRENT = null;
 let COVER_BUST = Date.now();
 
-function toast(msg, ms=3200){
+function toast(msg, ms=3400){
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.style.display = 'block';
@@ -224,12 +384,76 @@ function toast(msg, ms=3200){
   el._t = setTimeout(()=>{ el.style.display = 'none'; }, ms);
 }
 
+function fmtBytes(n){
+  if(n >= 1073741824) return (n/1073741824).toFixed(2) + ' GB';
+  if(n >= 1048576) return (n/1048576).toFixed(1) + ' MB';
+  if(n >= 1024) return (n/1024).toFixed(1) + ' KB';
+  return n + ' B';
+}
+
 function cleanQueryFromFilename(name){
-  return name.replace(/\.(iso|xiso|zar)$/i,'')
+  return name.replace(/\.(iso|xiso|zar|cci)$/i,'')
     .replace(/\s*\([^)]*\)/g,'')
     .replace(/\s*\[[^\]]*\]/g,'')
     .replace(/\s*-\s*/g,' ')
     .trim();
+}
+
+function toggleTraces(){
+  document.getElementById('traceBox').classList.toggle('open');
+}
+
+function setModalTab(which){
+  document.getElementById('mtabMeta').classList.toggle('active', which === 'meta');
+  document.getElementById('mtabCheats').classList.toggle('active', which === 'cheats');
+  document.getElementById('paneMeta').style.display = which === 'meta' ? 'grid' : 'none';
+  document.getElementById('paneCheats').style.display = which === 'cheats' ? 'flex' : 'none';
+  if(which === 'cheats' && CURRENT) loadCheatsForCurrent();
+}
+
+async function pollStatus(){
+  try{
+    const r = await fetch('/api/status');
+    const st = await r.json();
+    const badge = document.getElementById('telStatus');
+    if(st.playing){
+      badge.textContent = `Playing • ${st.peer || 'Xbox'}`;
+      badge.className = 'pill live';
+    } else if(st.connected){
+      badge.textContent = `Menu • ${st.peer || 'Xbox'}`;
+      badge.className = 'pill blue';
+    } else {
+      badge.textContent = st.peer ? `Idle (${st.peer})` : 'Console: Idle';
+      badge.className = 'pill';
+    }
+    document.getElementById('telGame').textContent = st.game ? `${st.game.title} (${st.game.format})` : '—';
+    document.getElementById('telReads').textContent = `${st.reads || 0} reads / ${fmtBytes(st.bytes_served || 0)}`;
+    document.getElementById('telRate').textContent = `${((st.bps || 0) / 1048576).toFixed(2)} MB/s`;
+    const v = st.vnic || {};
+    document.getElementById('telVnic').textContent = v.state === 'connected'
+      ? `connected (tx ${v.tx || 0} / rx ${v.rx || 0})`
+      : (v.state || 'idle');
+    document.getElementById('telErr').textContent = `${st.resends || 0} / ${st.errors || 0}`;
+    const box = document.getElementById('traceBox');
+    box.innerHTML = '';
+    for(const tr of (st.traces || []).slice().reverse()){
+      const d = document.createElement('div');
+      d.className = 'trace-line' + (tr.kind === 'error' ? ' err' : '');
+      d.textContent = `[${tr.peer || '-'}] ${tr.text}${tr.value ? ' = ' + tr.value : ''}`;
+      box.appendChild(d);
+    }
+    const cp = document.getElementById('convertPill');
+    const cv = st.convert || {};
+    if(cv.running){
+      cp.style.display = 'inline-block';
+      cp.textContent = `ZAR: ${cv.stage} ${cv.file}`;
+    } else if(cv.stage && cv.stage !== 'idle'){
+      cp.style.display = 'inline-block';
+      cp.textContent = cv.error ? `ZAR failed: ${cv.error}` : `ZAR: ${cv.file} → ${cv.stage}`;
+    } else {
+      cp.style.display = 'none';
+    }
+  } catch(_){}
 }
 
 async function loadGames(){
@@ -261,13 +485,16 @@ function renderGrid(){
   const list = GAMES.filter(g => {
     if(FILTER_MODE === 'no-igdb' && g.sources.includes('igdb')) return false;
     if(FILTER_MODE === 'no-cover' && g.has_cover) return false;
+    if(FILTER_MODE === 'cheats' && !(g.cheat_count > 0)) return false;
+    if(FILTER_MODE === 'multidisc' && !(g.disc_total > 1)) return false;
     if(FILTER_MODE === 'dupes' && !dupes.has(g.title_id)) return false;
     if(FILTER_MODE === 'overridden' && !g.sources.includes('override')) return false;
     if(!q) return true;
     return (g.title||'').toLowerCase().includes(q)
       || (g.file||'').toLowerCase().includes(q)
       || (g.serial||'').toLowerCase().includes(q)
-      || (g.title_id||'').toLowerCase().includes(q);
+      || (g.title_id||'').toLowerCase().includes(q)
+      || (g.format||'').toLowerCase().includes(q);
   });
   const grid = document.getElementById('grid');
   grid.innerHTML = '';
@@ -300,6 +527,22 @@ function renderGrid(){
     s2.textContent = g.file;
     const badges = document.createElement('div');
     badges.className = 'badges';
+    const bf = document.createElement('span');
+    bf.className = 'badge fmt';
+    bf.textContent = g.format || 'ISO';
+    badges.appendChild(bf);
+    if(g.disc_total > 1){
+      const bd = document.createElement('span');
+      bd.className = 'badge ov';
+      bd.textContent = `disc ${g.disc_num}/${g.disc_total}`;
+      badges.appendChild(bd);
+    }
+    if(g.cheat_count > 0){
+      const bc = document.createElement('span');
+      bc.className = 'badge ov';
+      bc.textContent = `${g.cheat_count} cheats`;
+      badges.appendChild(bc);
+    }
     for(const src of g.sources){
       const b = document.createElement('span');
       b.className = 'badge' + (src === 'override' ? ' ov' : '');
@@ -326,8 +569,11 @@ function renderGrid(){
 
 function openModal(g){
   CURRENT = g;
+  setModalTab('meta');
   document.getElementById('mTitle').textContent = g.title || g.file;
   document.getElementById('mSerial').textContent = `${g.serial} (vol ${g.volume})`;
+  document.getElementById('mFormat').textContent = `${g.format || 'ISO'} • ${fmtBytes(g.size || 0)}`;
+  document.getElementById('convertBtn').style.display = g.convertible ? 'inline-block' : 'none';
   document.getElementById('mFile').textContent = g.file;
   document.getElementById('mXbe').textContent = `XBE: ${g.xbe_title} • ID ${g.title_id}`;
   document.getElementById('mSources').textContent = `Sources: ${g.sources.join(', ') || 'none'}`;
@@ -361,6 +607,117 @@ function openModal(g){
 function closeModal(){
   document.getElementById('modalBg').classList.remove('open');
   CURRENT = null;
+}
+
+async function loadCheatsForCurrent(){
+  if(!CURRENT) return;
+  document.getElementById('cheatJsonName').textContent = `${CURRENT.title_id}.json`;
+  const r = await fetch(`/api/cheats/${CURRENT.title_id}`);
+  const data = await r.json();
+  const list = document.getElementById('cheatList');
+  list.innerHTML = '';
+  if(!(data.cheats || []).length){
+    list.innerHTML = '<div class="note">No cheats or patches loaded for this Title ID yet.</div>';
+  } else {
+    for(const c of data.cheats){
+      const row = document.createElement('div');
+      row.className = 'cheat-item';
+      row.innerHTML = `<strong style="flex:1"></strong><span class="badge ov"></span>`;
+      row.querySelector('strong').textContent = c.name + (c.description ? ` — ${c.description}` : '');
+      row.querySelector('span').textContent = c.kind;
+      list.appendChild(row);
+    }
+  }
+  document.getElementById('fCheatJson').value = data.json_text || '';
+  const up = document.getElementById('uploadedPatches');
+  up.innerHTML = '';
+  for(const fn of (data.patch_files || [])){
+    const span = document.createElement('span');
+    span.style.marginRight = '10px';
+    span.textContent = fn + ' ';
+    const del = document.createElement('button');
+    del.className = 'danger';
+    del.style.padding = '2px 7px';
+    del.textContent = '×';
+    del.onclick = () => deletePatchFile(fn);
+    span.appendChild(del);
+    up.appendChild(span);
+  }
+}
+
+async function saveCheatJson(){
+  if(!CURRENT) return;
+  try{
+    const r = await fetch(`/api/cheats/${CURRENT.title_id}`, {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({json: document.getElementById('fCheatJson').value}),
+    });
+    const data = await r.json();
+    if(!r.ok) throw new Error(data.error || 'Save failed');
+    await loadGames();
+    await loadCheatsForCurrent();
+    toast('Cheat JSON saved and library refreshed!');
+  } catch(e){ toast('Error: ' + e.message, 5000); }
+}
+
+async function deleteCheatJson(){
+  if(!CURRENT) return;
+  try{
+    const r = await fetch(`/api/cheats/${CURRENT.title_id}`, {method:'DELETE'});
+    const data = await r.json();
+    if(!r.ok) throw new Error(data.error || 'Delete failed');
+    await loadGames();
+    await loadCheatsForCurrent();
+    toast('Cheat JSON deleted');
+  } catch(e){ toast('Error: ' + e.message, 5000); }
+}
+
+async function uploadPatch(){
+  if(!CURRENT) return;
+  const inp = document.getElementById('fPatchFile');
+  if(!inp.files || !inp.files[0]) return toast('Choose an .ips or .bps file first');
+  try{
+    const b64 = await fileToBase64(inp.files[0]);
+    const r = await fetch(`/api/cheats/${CURRENT.title_id}`, {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({patch_name: inp.files[0].name, patch_base64: b64}),
+    });
+    const data = await r.json();
+    if(!r.ok) throw new Error(data.error || 'Upload failed');
+    inp.value = '';
+    await loadGames();
+    await loadCheatsForCurrent();
+    toast('Patch uploaded and library refreshed!');
+  } catch(e){ toast('Error: ' + e.message, 5000); }
+}
+
+async function deletePatchFile(fname){
+  if(!CURRENT) return;
+  try{
+    const r = await fetch(`/api/cheats/${CURRENT.title_id}?file=${encodeURIComponent(fname)}`, {method:'DELETE'});
+    const data = await r.json();
+    if(!r.ok) throw new Error(data.error || 'Delete failed');
+    await loadGames();
+    await loadCheatsForCurrent();
+    toast(`Deleted ${fname}`);
+  } catch(e){ toast('Error: ' + e.message, 5000); }
+}
+
+async function startConvert(){
+  if(!CURRENT) return;
+  try{
+    const r = await fetch('/api/convert', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({volume: CURRENT.volume}),
+    });
+    const data = await r.json();
+    if(!r.ok) throw new Error(data.error || 'Conversion failed');
+    toast(`Started ISO → ZAR conversion to ${data.output}`);
+    pollStatus();
+  } catch(e){ toast('Error: ' + e.message, 5000); }
 }
 
 async function searchIgdb(){
@@ -532,13 +889,34 @@ for(const tab of document.querySelectorAll('.tab')){
   });
 }
 loadGames();
+pollStatus();
+setInterval(pollStatus, 2000);
 </script>
 </body>
 </html>
 """
 
 
-def make_handler(get_games, metadata, reload_library, activity, log=None):
+def _serialize_cheat(entry):
+    has_xbe = bool(getattr(entry, "xbe_patches", None))
+    has_mem = bool(getattr(entry, "memory_ops", None))
+    kind = "XBE+MEM" if (has_xbe and has_mem) else ("XBE" if has_xbe else ("MEM" if has_mem else "EMPTY"))
+    return {
+        "name": entry.name,
+        "description": entry.description,
+        "kind": kind,
+        "mem_ops": len(getattr(entry, "memory_ops", ()) or ()),
+        "xbe_patches": len(getattr(entry, "xbe_patches", ()) or ()),
+    }
+
+
+def make_handler(get_games, metadata, reload_library, activity, log=None, telemetry=None, get_cheats=None,
+                 cheat_write_dir=None, zar_out_dir=None):
+    converter = _ConvertManager(zar_out_dir=zar_out_dir, reload_library=reload_library, log=log)
+    cheat_dir = Path(cheat_write_dir) if cheat_write_dir else (
+        metadata.cache / "cheats" if getattr(metadata, "cache", None) else None
+    )
+
     class WebHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass
@@ -587,12 +965,64 @@ def make_handler(get_games, metadata, reload_library, activity, log=None):
             if path == "/" or path == "/index.html":
                 self._send(HTTPStatus.OK, "text/html; charset=utf-8", HTML_PAGE.encode("utf-8"))
                 return
+            if path == "/api/status":
+                games_by_vol = {g.volume: g for g in get_games()}
+                if telemetry is not None:
+                    snap = telemetry.snapshot(games_by_vol)
+                else:
+                    snap = {
+                        "connected": False,
+                        "playing": bool(activity and activity.get("playing")),
+                        "peer": "",
+                        "idle_sec": None,
+                        "volume": None,
+                        "game": None,
+                        "reads": 0,
+                        "bytes_served": 0,
+                        "resends": 0,
+                        "errors": 0,
+                        "bps": 0,
+                        "vnic": {"state": "idle", "traps": 0, "tx": 0, "rx": 0},
+                        "traces": [],
+                    }
+                snap["convert"] = converter.snapshot()
+                self._json(HTTPStatus.OK, snap)
+                return
+            if path == "/api/convert/status":
+                self._json(HTTPStatus.OK, converter.snapshot())
+                return
             if path == "/api/games":
-                games = [game_to_dict(g, metadata) for g in get_games()]
+                by_title = get_cheats() if get_cheats else {}
+                games = [game_to_dict(g, metadata, by_title) for g in get_games()]
                 self._json(HTTPStatus.OK, {
                     "games": games,
                     "playing": bool(activity and activity.get("playing")),
                     "igdb_configured": bool(metadata and metadata.igdb_credentials and not metadata.offline),
+                })
+                return
+            if path.startswith("/api/cheats/"):
+                tid_str = path[len("/api/cheats/"):].upper()
+                if not TITLE_ID_RE.match(tid_str):
+                    self._json(HTTPStatus.BAD_REQUEST, {"error": "title_id must be 8 hex digits"})
+                    return
+                tid = int(tid_str, 16)
+                by_title = get_cheats() if get_cheats else {}
+                entries = [_serialize_cheat(e) for e in by_title.get(tid, [])]
+                json_text = ""
+                patch_files = []
+                if cheat_dir is not None:
+                    jf = cheat_dir / f"{tid_str}.json"
+                    if jf.is_file():
+                        json_text = jf.read_text(encoding="utf-8", errors="replace")
+                    sub = cheat_dir / tid_str
+                    if sub.is_dir():
+                        patch_files = sorted(p.name for p in sub.iterdir()
+                                             if p.is_file() and p.suffix.lower() in (".ips", ".bps"))
+                self._json(HTTPStatus.OK, {
+                    "title_id": tid_str,
+                    "cheats": entries,
+                    "json_text": json_text,
+                    "patch_files": patch_files,
                 })
                 return
             if path.startswith("/api/cover/"):
@@ -634,6 +1064,79 @@ def make_handler(get_games, metadata, reload_library, activity, log=None):
                     self._json(HTTPStatus.OK, {"deferred": True, "games": len(get_games())})
                 else:
                     self._json(HTTPStatus.OK, {"deferred": False, "games": len(games)})
+                return
+            if path == "/api/convert":
+                body, err = self._read_json()
+                if err is not None:
+                    self._json(err[0], {"error": err[1]})
+                    return
+                game = self._find_game(str(body.get("volume", "")))
+                if game is None:
+                    self._json(HTTPStatus.NOT_FOUND, {"error": "unknown volume"})
+                    return
+                try:
+                    st = converter.start(game)
+                except RuntimeError as exc:
+                    self._json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                    return
+                except (ValueError, OSError) as exc:
+                    self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                self._json(HTTPStatus.ACCEPTED, st)
+                return
+            if path.startswith("/api/cheats/"):
+                if cheat_dir is None:
+                    self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "writable cheats directory not configured"})
+                    return
+                tid_str = path[len("/api/cheats/"):].upper()
+                if not TITLE_ID_RE.match(tid_str):
+                    self._json(HTTPStatus.BAD_REQUEST, {"error": "title_id must be 8 hex digits"})
+                    return
+                body, err = self._read_json()
+                if err is not None:
+                    self._json(err[0], {"error": err[1]})
+                    return
+                cheat_dir.mkdir(parents=True, exist_ok=True)
+                if "json" in body:
+                    raw_text = str(body["json"]).strip()
+                    if not raw_text:
+                        self._json(HTTPStatus.BAD_REQUEST, {"error": "JSON content is empty"})
+                        return
+                    try:
+                        parsed_pack = json.loads(raw_text)
+                        if not isinstance(parsed_pack, dict):
+                            raise ValueError("cheat pack must be a JSON object")
+                        parsed_pack.setdefault("title_id", tid_str)
+                        tmp = cheat_dir / f"{tid_str}.json.tmp"
+                        tmp.write_text(json.dumps(parsed_pack, indent=2), encoding="utf-8")
+                        cheats_mod._parse_json_file(tmp)
+                        tmp.replace(cheat_dir / f"{tid_str}.json")
+                    except (ValueError, OSError) as exc:
+                        tmp = cheat_dir / f"{tid_str}.json.tmp"
+                        if tmp.exists():
+                            tmp.unlink()
+                        self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                        return
+                elif "patch_name" in body and "patch_base64" in body:
+                    fname = Path(str(body["patch_name"])).name
+                    if not SAFE_PATCH_RE.match(fname):
+                        self._json(HTTPStatus.BAD_REQUEST, {"error": "patch filename must end in .ips or .bps"})
+                        return
+                    try:
+                        raw = base64.b64decode(str(body["patch_base64"]), validate=True)
+                        if len(raw) > 4 * 1024 * 1024:
+                            raise ValueError("patch exceeds 4 MiB limit")
+                        sub = cheat_dir / tid_str
+                        sub.mkdir(parents=True, exist_ok=True)
+                        (sub / fname).write_bytes(raw)
+                    except (ValueError, OSError) as exc:
+                        self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                        return
+                else:
+                    self._json(HTTPStatus.BAD_REQUEST, {"error": "provide 'json' or 'patch_name'+'patch_base64'"})
+                    return
+                games = reload_library()
+                self._json(HTTPStatus.OK, {"saved": True, "deferred": games is None})
                 return
             if path.startswith("/api/games/") and path.endswith("/override"):
                 vol_str = path[len("/api/games/"):-len("/override")]
@@ -684,6 +1187,28 @@ def make_handler(get_games, metadata, reload_library, activity, log=None):
         def do_DELETE(self):
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
+            if path.startswith("/api/cheats/"):
+                if cheat_dir is None:
+                    self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "writable cheats directory not configured"})
+                    return
+                tid_str = path[len("/api/cheats/"):].upper()
+                if not TITLE_ID_RE.match(tid_str):
+                    self._json(HTTPStatus.BAD_REQUEST, {"error": "title_id must be 8 hex digits"})
+                    return
+                qs = urllib.parse.parse_qs(parsed.query)
+                fname = (qs.get("file") or [""])[0].strip()
+                if fname:
+                    if not SAFE_PATCH_RE.match(fname):
+                        self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid patch filename"})
+                        return
+                    target = cheat_dir / tid_str / fname
+                else:
+                    target = cheat_dir / f"{tid_str}.json"
+                if target.is_file():
+                    target.unlink()
+                games = reload_library()
+                self._json(HTTPStatus.OK, {"deleted": True, "deferred": games is None})
+                return
             if path.startswith("/api/games/") and path.endswith("/override"):
                 vol_str = path[len("/api/games/"):-len("/override")]
                 game = self._find_game(vol_str)
@@ -705,8 +1230,10 @@ def make_handler(get_games, metadata, reload_library, activity, log=None):
     return WebHandler
 
 
-def start_web_server(bind, port, get_games, metadata, reload_library, activity=None, log=None):
-    handler = make_handler(get_games, metadata, reload_library, activity, log)
+def start_web_server(bind, port, get_games, metadata, reload_library, activity=None, log=None, telemetry=None,
+                     get_cheats=None, cheat_write_dir=None, zar_out_dir=None):
+    handler = make_handler(get_games, metadata, reload_library, activity, log, telemetry=telemetry,
+                           get_cheats=get_cheats, cheat_write_dir=cheat_write_dir, zar_out_dir=zar_out_dir)
     server = ThreadingHTTPServer((bind, port), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

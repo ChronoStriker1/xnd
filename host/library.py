@@ -1,10 +1,12 @@
 """Index a folder of Xbox disc images and attach game information to each one."""
 
+import bisect
 from dataclasses import dataclass, field
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -16,7 +18,9 @@ import urllib.request
 SECTOR = 2048
 XDVDFS_MAGIC = b"MICROSOFT*XBOX*MEDIA"
 REDUMP_GAME_PARTITION = 0x18300000
-IMAGE_SUFFIXES = {".iso", ".xiso", ".zar"}
+IMAGE_SUFFIXES = {".iso", ".xiso", ".zar", ".cci"}
+GAME_FLAG_HAS_CHEATS = 0x80000000
+DISC_RE = re.compile(r"(?:[\(\[\s_-]+|^)(?:disc|disk|cd)\s*(\d+)(?:[\)\]\s_-]|$)", re.IGNORECASE)
 COVER_WIDTH, COVER_HEIGHT = 192, 272
 XDB_RAW = "https://raw.githubusercontent.com/xemu-project/xdb/main/titles"
 GAMEDB_URL = "https://github.com/niemasd/GameDB-XBOX/releases/latest/download/XBOX.data.json"
@@ -118,6 +122,94 @@ class ArchiveDisc:
         return self.disc.read(offset, length)
 
 
+class FolderDisc:
+    """An XDVDFS disc built on the fly from an extracted Xbox game directory."""
+
+    kind = 4
+    crc32 = 0
+
+    def __init__(self, root):
+        import xdvdfs
+        self.path = Path(root)
+        self._spans = []
+        self._starts = []
+        self._fds = {}
+        self._fd_order = []
+        entries = []
+        cursor = 0
+        self.default_xbe_path = None
+        for dirpath, dirnames, filenames in os.walk(self.path):
+            dirnames.sort(key=str.lower)
+            filenames.sort(key=str.lower)
+            rel_dir = Path(dirpath).relative_to(self.path)
+            for fname in filenames:
+                fpath = Path(dirpath) / fname
+                if not fpath.is_file():
+                    continue
+                size = fpath.stat().st_size
+                rel = (rel_dir / fname).as_posix() if rel_dir != Path(".") else fname
+                if rel.lower() == "default.xbe":
+                    self.default_xbe_path = fpath
+                entries.append((rel, size, cursor))
+                if size > 0:
+                    self._starts.append(cursor)
+                    self._spans.append((cursor, size, fpath))
+                    cursor += size
+        self.disc = xdvdfs.VirtualDisc(entries, self._read_source)
+        self.size = self.disc.size
+
+    def _get_fd(self, fpath):
+        fd = self._fds.get(fpath)
+        if fd is not None:
+            return fd
+        if len(self._fd_order) >= 8:
+            old = self._fd_order.pop(0)
+            old_fd = self._fds.pop(old, None)
+            if old_fd is not None:
+                try:
+                    os.close(old_fd)
+                except OSError:
+                    pass
+        fd = os.open(fpath, os.O_RDONLY)
+        self._fds[fpath] = fd
+        self._fd_order.append(fpath)
+        return fd
+
+    def close(self):
+        for fd in self._fds.values():
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self._fds.clear()
+        self._fd_order.clear()
+
+    def __del__(self):
+        self.close()
+
+    def _read_source(self, offset, length):
+        out = bytearray(length)
+        done = 0
+        idx = max(bisect.bisect_right(self._starts, offset) - 1, 0)
+        while done < length and idx < len(self._spans):
+            start, size, fpath = self._spans[idx]
+            lo = max(start, offset + done)
+            hi = min(start + size, offset + length)
+            if lo < hi:
+                data = os.pread(self._get_fd(fpath), hi - lo, lo - start)
+                if len(data) != hi - lo:
+                    raise OSError(f"short read from {fpath}")
+                out[done:done + len(data)] = data
+                done += len(data)
+            idx += 1
+        if done != length:
+            raise OSError(f"short folder disc read: {done} of {length}")
+        return bytes(out)
+
+    def read(self, offset, length):
+        return self.disc.read(offset, length)
+
+
 @dataclass
 class Game:
     path: Path
@@ -128,6 +220,9 @@ class Game:
     info: GameInfo
     cover: bytes = b""
     volume: int = 0
+    disc_group: str = ""
+    disc_num: int = 0
+    disc_total: int = 0
 
     @property
     def size(self):
@@ -136,6 +231,44 @@ class Game:
     @property
     def serial(self):
         return serial_for(self.title_id)
+
+    @property
+    def format(self):
+        if self.path.is_dir():
+            return "FOLDER"
+        suf = self.path.suffix.lower()
+        if suf == ".zar":
+            return "ZAR"
+        if suf == ".cci":
+            return "CCI"
+        return "ISO"
+
+
+def parse_disc_number(name):
+    """Extract (group_key, disc_num) if name indicates a multi-disc entry, else ('', 0)."""
+    stem = Path(name).stem if "." in name else name
+    m = DISC_RE.search(stem)
+    if not m:
+        return "", 0
+    num = int(m.group(1))
+    group = re.sub(r"\s+", " ", (stem[:m.start()] + " " + stem[m.end():])).strip(" -_()[]")
+    return group.lower(), num
+
+
+def assign_disc_groups(games):
+    by_group = {}
+    for g in games:
+        grp, num = parse_disc_number(g.path.name)
+        g.disc_group = grp
+        g.disc_num = num
+        g.disc_total = 0
+        if grp:
+            by_group.setdefault(grp, []).append(g)
+    for grp, members in by_group.items():
+        total = max(len(members), max(m.disc_num for m in members))
+        for m in members:
+            m.disc_total = total
+    return games
 
 
 def serial_for(title_id):
@@ -184,14 +317,64 @@ def read_certificate(xbe):
     return title_id, name, regions
 
 
+def find_root_file_reader(read_fn, offset, name):
+    vol = read_fn(offset + 32 * SECTOR, SECTOR)
+    if vol[:len(XDVDFS_MAGIC)] != XDVDFS_MAGIC:
+        return None
+    root_sector, root_size = struct.unpack_from("<II", vol, 0x14)
+    table = read_fn(offset + root_sector * SECTOR, root_size)
+    pending = [0]
+    while pending:
+        node = pending.pop()
+        if node * 4 + 14 > len(table):
+            continue
+        left, right, sector, size, _, length = struct.unpack_from("<HHIIBB", table, node * 4)
+        if left == 0xFFFF:
+            continue
+        if table[node * 4 + 14:node * 4 + 14 + length].decode("latin-1").lower() == name:
+            return sector, size
+        pending += [child for child in (left, right) if child]
+    return None
+
+
 def probe_image(path):
     """Return (disc, title id, XBE title, region mask), or None if this is not an Xbox game image."""
+    path = Path(path)
+    if path.is_dir():
+        disc = FolderDisc(path)
+        if disc.default_xbe_path is None:
+            disc.close()
+            return None
+        with disc.default_xbe_path.open("rb") as fh:
+            xbe = fh.read(1 << 20)
+        return (disc, *read_certificate(xbe))
     if path.suffix.lower() == ".zar":
         disc = ArchiveDisc(path)
         if disc.default_xbe is None:
             return None
         xbe = disc.archive.read(disc.default_xbe.offset, min(disc.default_xbe.size, 1 << 20))
         return (disc, *read_certificate(xbe))
+    if path.suffix.lower() == ".cci":
+        import cci
+        raw_disc = cci.CCIDisc(path, 0)
+        part_off = None
+        for cand in (0, REDUMP_GAME_PARTITION):
+            if cand + 33 * SECTOR <= raw_disc.total_size:
+                if raw_disc.read_raw(cand + 32 * SECTOR, len(XDVDFS_MAGIC)) == XDVDFS_MAGIC:
+                    part_off = cand
+                    break
+        if part_off is None:
+            raw_disc.close()
+            return None
+        entry = find_root_file_reader(raw_disc.read_raw, part_off, "default.xbe")
+        if entry is None:
+            raw_disc.close()
+            return None
+        sector, size = entry
+        xbe = raw_disc.read_raw(part_off + sector * SECTOR, min(size, 1 << 20))
+        raw_disc.partition_offset = part_off
+        raw_disc.size = raw_disc.total_size - part_off
+        return (raw_disc, *read_certificate(xbe))
     with path.open("rb") as handle:
         offset = game_partition(handle)
         if offset is None:
@@ -552,17 +735,48 @@ def cover_pixels(image_bytes, cache_path=None):
     return b""
 
 
+def _has_default_xbe(folder):
+    try:
+        with os.scandir(folder) as it:
+            for entry in it:
+                if entry.is_file() and entry.name.lower() == "default.xbe":
+                    return True
+    except OSError:
+        pass
+    return False
+
+
 def image_files(folders):
+    import cci
     seen = set()
     found = []
     for folder in folders:
-        for path in Path(folder).rglob("*"):
-            if path.suffix.lower() not in IMAGE_SUFFIXES or not path.is_file() or path.resolve() in seen:
+        root = Path(folder)
+        if not root.exists():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            cur = Path(dirpath)
+            if cur != root and _has_default_xbe(cur):
+                resolved = cur.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    found.append(cur)
+                dirnames.clear()
                 continue
-            if path.suffix.lower() != ".zar" and path.with_suffix(".zar").is_file():
-                continue
-            seen.add(path.resolve())
-            found.append(path)
+            for fname in filenames:
+                path = cur / fname
+                suf = path.suffix.lower()
+                if suf not in IMAGE_SUFFIXES or not path.is_file():
+                    continue
+                if suf == ".cci" and cci.is_secondary_split(path):
+                    continue
+                if suf != ".zar" and path.with_suffix(".zar").is_file():
+                    continue
+                resolved = path.resolve()
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                found.append(path)
     return sorted(found, key=lambda p: p.name.lower())
 
 
@@ -610,7 +824,7 @@ def scan(folders, metadata, log=print, previous=None):
         games.append(game)
         log({"event": "image-indexed", "file": path.name, "serial": game.serial, "title": info.title,
              "sources": info.sources, "cover": bool(game.cover)})
-    return games
+    return assign_disc_groups(games)
 
 
 CATALOG_MAGIC = b"NLC1"
@@ -650,12 +864,15 @@ def assign_volumes(games, store=None):
     return games
 
 
-def catalog(games):
+def catalog(games, cheats_by_title=None):
     parts = [CATALOG_HEADER.pack(CATALOG_MAGIC, len(games), RECORD.size, COVER_WIDTH, COVER_HEIGHT)]
     for game in games:
         info = game.info
+        flags = game.xbe_regions
+        if cheats_by_title and cheats_by_title.get(game.title_id):
+            flags |= GAME_FLAG_HAS_CHEATS
         parts.append(RECORD.pack(
-            game.volume, game.title_id, game.size, game.xbe_regions, len(game.cover),
+            game.volume, game.title_id, game.size, flags, len(game.cover),
             text(game.serial, 16), text(info.title, 128), text(info.region, 48), text(info.release_date, 16),
             text(info.developer, 64), text(info.publisher, 64), text(info.genre, 64),
             text(game.path.name, 96), text(info.summary, 1024)))

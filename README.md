@@ -1,8 +1,8 @@
 # XND (Xbox Network Disc)
 
-XND (Xbox Network Disc) is a resident network virtual DVD drive for a softmodded original Xbox — no modchip or RAM upgrade required. A stock 64 MB console mounts and streams retail Xbox game images (`.iso` and compressed `.zar`) live over Ethernet from a host server while games run normally with local saves and cache partitions.
+XND (Xbox Network Disc) is a resident network virtual DVD drive and Virtual NIC multiplexer for a softmodded original Xbox — no modchip or RAM upgrade required. A stock 64 MB console mounts and streams retail Xbox game images (`.iso`, `.xiso`, compressed `.zar`, Cerbios `.cci` including split `.1.cci`/`.2.cci`, and extracted game folders) live over Ethernet from a host server while games run normally with local saves, cache partitions, and concurrent Xbox networking / System Link via Virtual NIC multiplexing.
 
-On the development console (Xbox v1.6, kernel 5838, Rocky5 softmod v1.2.1 with NKPatcher 11 U04, 64 MiB RAM), all seven tested retail games — including XDK 5849 / Xbox Live-aware titles (*OutRun 2*, *Metal Wolf Chaos*, *Thousand Land*, *Touge R*, *Drihoo*, *Kikou Heidan J-Phoenix +*, and *The Wild Rings*) — boot and run from `.zar` images served over UDP, with in-game reset returning cleanly to the dashboard. See [docs/results/](docs/results/). Other kernel builds and simultaneous game networking / virtual NIC support are planned work.
+On the development console (Xbox v1.6, kernel `5838`, Rocky5 softmod `v1.2.1` with NKPatcher `NKP-V11_U04`, 64 MiB RAM), over 15 retail titles — including XDK 5849 / Xbox Live-enabled games (*Halo 2* with live System Link UDP `3074` LAN traffic, *Call of Duty 3*, *Midnight Club 3: DUB Edition REMIX*, *Capcom vs. SNK 2 EO*, *OutRun 2*, *OutRun 2006: Coast 2 Coast*, *Metal Wolf Chaos*) and heavy offline/DVD-9 titles (*Metal Gear Solid 2: Substance*, *Silent Hill 4: The Room*, *Star Wars: KOTOR II*, *Halo CE*, *Burnout 2*, *Tomb Raider: Legend*) — boot and run into live gameplay over UDP NLU2, with clean in-game reset and clean module unload back to the dashboard. See [docs/results/](docs/results/). Multi-kernel NKPatcher hook sites for retail kernels `3944`, `4034`, `4817`, `5101`, `5530`, `5713`, and `5838` are built in (hardware-verified on `5838`).
 
 ## Start here
 
@@ -35,16 +35,16 @@ On Unraid with the Compose Manager plugin, register the folder as an indirect pr
 
 ## Pick a game from the network
 
-Put XISO, Redump or ZArchive (`.zar`) images (or links to them) in one or more folders and serve them. When a folder holds both `name.iso` and `name.zar`, only the `.zar` is served.
+Put XISO, Redump `.iso`, ZArchive `.zar`, Cerbios `.cci` (single or split `.1.cci`/`.2.cci`), or extracted game folders (containing `default.xbe`) in one or more folders and serve them. When a folder holds both `name.iso` and `name.zar`, only the `.zar` is served.
 
-`.zar` files are [ZArchive](https://github.com/Exzap/ZArchive) archives: the game's files compressed with zstd. The server builds an XDVDFS disc from the archive on the fly, keeping the files in their original disc order. Convert and check an image with:
+`.zar` files are [ZArchive](https://github.com/Exzap/ZArchive) archives: the game's files compressed with zstd. The server builds an XDVDFS disc from the archive (or extracted folder) on the fly, keeping files in disc order. `.cci` images are decoded sector-by-sector with a built-in pure-Python LZ4 block decompressor (no third-party packages). Convert and check an image with:
 
 ```sh
 python3 host/zar_convert.py convert game.iso          # writes game.zar
 python3 host/zar_convert.py verify game.iso game.zar  # compares every file
 ```
 
-Both need Python 3.14 or newer for `compression.zstd`; the Docker image uses 3.14. To convert on the server, run them in the container with the library mounted somewhere other than `/lib`.
+Both need Python 3.14 or newer for `compression.zstd`; the Docker image uses 3.14. To convert on the server, run them in the container or use the built-in Web UI's one-click **Convert ISO → ZAR** button.
 
 ```sh
 python3 host/nlserve.py --library ~/xbox-games --igdb-credentials ~/.config/xnd/igdb \
@@ -53,23 +53,28 @@ python3 host/nlserve.py --library ~/xbox-games --igdb-credentials ~/.config/xnd/
 
 The server reads each image's `default.xbe` certificate for its title ID, turns that into a serial such as `AT-001`, and looks the game up in [xemu's xdb](https://github.com/xemu-project/xdb) (name, region, cover), [GameDB-XBOX](https://github.com/niemasd/GameDB-XBOX) (release date) and, with credentials, [IGDB](https://api-docs.igdb.com/) (genres, developer, publisher, summary, box art). Downloads are cached under `~/.cache/xnd/metadata`; `--offline` uses only the cache. The IGDB credentials file holds a Twitch client ID and secret on separate lines and must stay out of the repository. Covers are scaled with `ffmpeg` when it is installed.
 
-To manually search IGDB, fix mismatched titles or multi-disc games sharing a Title ID, edit metadata fields, upload custom covers, or trigger a live rescan, enable the built-in web UI with `--web-port 37180` (enabled by default in `compose.yaml` via `WEB_PORT=37180`). Overrides are saved per filename in `<metadata-cache>/overrides.json` and take effect immediately when no game is actively running.
+Enable the built-in web UI with `--web-port 37180` (enabled by default in `compose.yaml` via `WEB_PORT=37180`) to:
+- Monitor **live console telemetry** (`/api/status`: active game, reads, MB streamed, throughput, Virtual NIC TX/RX & state, resends/errors, and live traces)
+- Search IGDB, fix mismatched titles or multi-disc games sharing a Title ID, edit metadata fields, upload custom covers, and view format (`ISO`/`ZAR`/`CCI`/`FOLDER`) and multi-disc badges
+- Manage **cheats & patches** per Title ID (upload `.ips`/`.bps` patches or edit JSON cheat packs directly in the browser, saved to a writable `<cache>/cheats` overlay even when `/cheats` is mounted read-only)
+- Run verified background **`.iso` → `.zar` conversions** (`--zar-out` or alongside source when writable)
 
 To put the picker on the dashboard, copy `build/netlaunch/default.xbe`, the two DejaVu fonts and a `netlaunch.txt` to `E:\Applications\XND` (`host/xbox_deploy.py --root /E/Applications/XND`). The Rocky5 dashboard lists it under Applications.
 
-`netlaunch.txt` takes `ip=`, `netmask=`, `server=`, `port=` and `read_timeout=` (seconds a game read keeps retrying while the server is unreachable before failing like an unreadable disc; default 60, 0 retries forever).
+`netlaunch.txt` supports zero-config networking: set `ip=auto` (or omit `ip=`) for DHCP and `server=auto` (or omit `server=`) for UDP LAN broadcast discovery (`NLU2_OP_DISCOVER`). Static `ip=`, `netmask=`, `gateway=` (for cross-subnet servers), `server=`, `port=`, `vnic=off`, and `read_timeout=` (default 60s, 0 retries forever) are also supported.
 
-On the console, `mode=menu` (the default) opens the XND picker with four views (**List**, **Grid**, **Carousel**, and **Compact**), debounced LRU cover caching, accelerating scroll, and persistent preferences (`xnd_state.txt`). Adding or removing images on the server is picked up automatically when opening XND or selecting **Reload Game List**.
+On the console, `mode=menu` (the default) opens the XND picker with four views (**List**, **Grid**, **Carousel**, and **Compact**), persistent local cover caching (`D:\covers\`), on-screen keyword search, accelerating scroll, and persistent preferences (`xnd_state.txt`). Adding or removing images on the server is picked up automatically when opening XND or selecting **Reload Game List**.
 
 Picker controls:
 - **D-pad / Left Stick**: navigate (accelerates while held; **Left/Right** pages in List/Compact)
 - **LT / RT**: fast letter / group jump with overlay badge
+- **LS (Left Stick click)**: open on-screen keyword Search
 - **A**: launch game
 - **Y**: cycle view (`List` → `Grid` → `Carousel` → `Compact`)
 - **X**: toggle Favorite
-- **White**: full Game Info modal (scrollable summary, serial, title ID, filename; press **Y** here for Cheats & Patches)
-- **Black**: cycle list filter (`All` → `Favorites` → `Recent`)
-- **Start**: Options menu (game cheats/patches, view, sort by title/date/region/genre/size, region & letter filters, read timeout, live reload, reset filters)
+- **White**: full Game Info modal (scrollable summary, serial, title ID, VNIC status; press **Y** here for Cheats & Patches)
+- **Black**: cycle list filter (`All` → `Favorites` → `Recent` → `With Cheats`)
+- **Start**: scrollable Options menu (Search, Game Cheats/Patches, per-game Virtual NIC On/Shield toggle, view, sort, filters by list/region/genre/letter, read timeout, LAN Rediscover Server, Reload Game List, Reset Filters, **Unload XND & Exit**, Return to Dashboard)
 - **Back**: close overlay or return to the dashboard
 
 ## Cheats and patches
@@ -120,7 +125,7 @@ XBOX_FTP_USER=... XBOX_FTP_PASSWORD=... python3 host/xbox_deploy.py --host <cons
 python3 host/trace_view.py local/runs/server.jsonl
 ```
 
-The launcher refuses to install unless it finds kernel 5838 and NKPatcher's virtual DVD hook. `mode=launch` with `volume=<n>` skips the menu. `mode=test` with `relaunch-verify` runs the pattern self-test (serve `--pattern 134217728`) instead of launching. The module sends its traces to the server log.
+The launcher looks up NKPatcher's virtual DVD hook for retail kernels `3944`, `4034`, `4817`, `5101`, `5530`, `5713`, and `5838` (hardware-verified on `5838`). `mode=launch` with `volume=<n>` skips the menu. `mode=test` with `relaunch-verify` runs the pattern self-test (serve `--pattern 134217728`) instead of launching. The module sends its traces to the server log.
 
 ## Run the network probe
 
@@ -137,6 +142,6 @@ The deploy tool writes only under `E:\XND` (or an allowed `--root`), reads the f
 
 ## Architecture and roadmap
 
-XND chains a resident kernel module (`xbox/netdisk`) into NKPatcher's virtual DVD path, backed by a polling nvnet driver adapted from nxdk speaking NLU2 over UDP. Saves and normal cache partitions stay on the internal hard drive. While `netdisk` owns the NIC for disc reads, title `XNet` stacks see the Ethernet cable as unplugged; virtual NIC multiplexing for concurrent System Link / Insignia play is planned future work.
+XND chains a resident kernel module (`xbox/netdisk`, ~236 KiB allocated above `0x03F00000`) into NKPatcher's virtual DVD path, backed by a polling nvnet driver adapted from nxdk speaking NLU2 over UDP with a 64 KiB cache-coherent small-read cache. Saves and normal cache partitions stay on the internal hard drive. A private-PTE + `#PF` MMIO trap Virtual NIC (`xbox/netdisk/vnic.h`) multiplexes the physical Ethernet NIC and virtualizes IRQ 4 so games can use System Link and Xbox Live / Insignia concurrently with remote disc streaming (with a per-game Shield fallback toggle in the picker).
 
-Third-party research copies under `research/sources/` retain their upstream notices. A license for new project code has not yet been selected.
+Original XND project code is licensed under the [MIT License](LICENSE). Third-party research copies under `research/sources/` retain their upstream notices.

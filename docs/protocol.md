@@ -59,7 +59,7 @@ An image whose size is not a multiple of 2048 ends with a truncated sector.
 
 ## NLU2 over UDP
 
-The resident network disk uses NLU2. It runs on the same port as NLR1, over UDP, because the resident driver has no TCP stack. Each request is one datagram of 28 bytes: the NLR1 request layout with magic `NLU2`, followed by a 4-byte volume number. `INFO` (1), `READ` (2, 1 to 32768 bytes), `LOG` (3, carries trace text after the 28-byte header with no reply), and `SET_PATCH` (4, selects a 32-bit cheat/patch bitmask in the `offset` field for `volume` and returns the 16-byte `INFO` payload) are supported.
+The resident network disk uses NLU2. It runs on the same port as NLR1, over UDP, because the resident driver has no TCP stack. Each request is one datagram of 28 bytes: the NLR1 request layout with magic `NLU2`, followed by a 4-byte volume number. `INFO` (1), `READ` (2, 1 to 32768 bytes), `LOG` (3, carries trace text after the 28-byte header with no reply), `SET_PATCH` (4, selects a 32-bit cheat/patch bitmask in the `offset` field for `volume` and returns the 16-byte `INFO` payload), and `DISCOVER` (5, broadcast to `255.255.255.255:port` for LAN server auto-discovery; answered with a 16-byte `<IIII` payload carrying protocol version `2`, game count, and two reserved zeros) are supported.
 
 | Volume | Contents |
 |---|---|
