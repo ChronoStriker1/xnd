@@ -57,7 +57,20 @@ To put the picker on the dashboard, copy `build/netlaunch/default.xbe`, the two 
 
 `netlaunch.txt` takes `ip=`, `netmask=`, `server=`, `port=` and `read_timeout=` (seconds a game read keeps retrying while the server is unreachable before failing like an unreadable disc; default 60, 0 retries forever).
 
-On the console, `mode=menu` (the default) shows the list with cover, release date, region, genres, developer, publisher and summary. Up and down move, left and right page, A or Start plays, and Back returns to the dashboard. Deploy the two DejaVu font files from `build/netlaunch` next to the XBE.
+On the console, `mode=menu` (the default) opens the XND picker with four views (**List**, **Grid**, **Carousel**, and **Compact**), debounced LRU cover caching, accelerating scroll, and persistent preferences (`xnd_state.txt`). Adding or removing images on the server is picked up automatically when opening XND or selecting **Reload Game List**.
+
+Picker controls:
+- **D-pad / Left Stick**: navigate (accelerates while held; **Left/Right** pages in List/Compact)
+- **LT / RT**: fast letter / group jump with overlay badge
+- **A**: launch game
+- **Y**: cycle view (`List` → `Grid` → `Carousel` → `Compact`)
+- **X**: toggle Favorite
+- **White**: full Game Info modal (scrollable summary, serial, title ID, filename)
+- **Black**: cycle list filter (`All` → `Favorites` → `Recent`)
+- **Start**: Options menu (view, sort by title/date/region/genre/size, region & letter filters, read timeout, live reload, reset filters)
+- **Back**: close overlay or return to the dashboard
+
+Deploy the two DejaVu font files from `build/netlaunch` next to `default.xbe`.
 
 ## Launch a game from the network
 

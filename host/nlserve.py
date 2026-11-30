@@ -201,7 +201,7 @@ def udp_replies(volumes, data):
             for at in range(0, length, UDP_CHUNK)]
 
 
-def serve_udp(sock, volumes, log, trace):
+def serve_udp(sock, volumes, log, trace, refresh=None):
     while True:
         data, peer = sock.recvfrom(2048)
         if len(data) > UDP_REQUEST.size and data[:4] == UDP_MAGIC and UDP_REQUEST.unpack_from(data)[1] == OP_LOG:
@@ -209,6 +209,10 @@ def serve_udp(sock, volumes, log, trace):
             log({"event": "xbox-trace", "peer": peer[0],
                  "text": data[UDP_REQUEST.size:].decode("utf-8", "replace"), "value": f"{value:08x}"})
             continue
+        if refresh and len(data) == UDP_REQUEST.size and data[:4] == UDP_MAGIC:
+            _, op, _, _, _, volume = UDP_REQUEST.unpack(data)
+            if op == OP_INFO and volume == CATALOG_VOLUME:
+                refresh(volumes)
         replies = udp_replies(volumes, data)
         if replies is None:
             log({"event": "udp-ignored", "peer": peer[0], "bytes": len(data)})
@@ -255,6 +259,35 @@ def igdb_credentials(path):
     return (client_id, secret) if client_id and secret else None
 
 
+def library_signature(folders, image_files_fn):
+    sig = []
+    for path in image_files_fn(folders):
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        sig.append((str(path), st.st_mtime_ns, st.st_size))
+    return sig
+
+
+def make_library_refresher(folders, metadata, log, initial_sig):
+    import library
+    state = {"sig": initial_sig}
+
+    def refresh(volumes):
+        sig = library_signature(folders, library.image_files)
+        if sig == state["sig"]:
+            return False
+        games = library.scan(folders, metadata, log)
+        volumes.clear()
+        volumes.update(library_volumes(games, library.catalog(games)))
+        state["sig"] = sig
+        log({"event": "library-reloaded", "games": len(games)})
+        return True
+
+    return refresh
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
@@ -273,13 +306,16 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     with Server((args.bind, args.port), None, args.log, args.trace) as server:
+        refresh = None
         if args.library:
             import library
             metadata = library.Metadata(args.metadata_cache or library.default_cache_dir(),
                                         igdb_credentials(args.igdb_credentials), args.offline)
+            sig = library_signature(args.library, library.image_files)
             games = library.scan(args.library, metadata, server.log)
             volumes = library_volumes(games, library.catalog(games))
             server.image = volumes.get(0) or BytesImage(b"")
+            refresh = make_library_refresher(args.library, metadata, server.log, sig)
             summary = {"games": len(games)}
         else:
             server.image = FileImage(args.image) if args.image else PatternImage(args.pattern)
@@ -288,7 +324,7 @@ def main(argv=None):
         udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         udp.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)
         udp.bind((args.bind, args.port))
-        threading.Thread(target=serve_udp, args=(udp, volumes, server.log, args.trace), daemon=True).start()
+        threading.Thread(target=serve_udp, args=(udp, volumes, server.log, args.trace, refresh), daemon=True).start()
         server.log({"event": "listening", "port": server.server_address[1], **summary})
         try:
             server.serve_forever()

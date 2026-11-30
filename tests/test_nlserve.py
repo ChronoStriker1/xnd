@@ -128,6 +128,21 @@ class UdpTest(unittest.TestCase):
             self.assertEqual(read(nlserve.CATALOG_VOLUME, 7), b"catalog")
             self.assertEqual(read(nlserve.COVER_VOLUME, 2), b"\1\2")
 
+    def test_library_refresher_rescans_on_change(self):
+        import library
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            metadata = library.Metadata(folder / "cache", None, offline=True)
+            logs = []
+            sig = nlserve.library_signature([folder], library.image_files)
+            refresh = nlserve.make_library_refresher([folder], metadata, logs.append, sig)
+            volumes = {}
+            self.assertFalse(refresh(volumes))
+            (folder / "new.iso").write_bytes(b"not-an-xbox-iso")
+            self.assertTrue(refresh(volumes))
+            self.assertIn(nlserve.CATALOG_VOLUME, volumes)
+            self.assertFalse(refresh(volumes))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -283,8 +283,12 @@ static netdisk_t *install(void)
     int32_t status = m->install();
     m->log = NULL;
     if (!NT_SUCCESS(status)) {
-        say("module install failed: %08x (nic inits %u)\n", status, m->stats.nic_inits);
-        return NULL;
+        if (g_mode == MODE_MENU && (status == (int32_t)0xC00000B5 || status == (int32_t)0xC000009D)) {
+            say("catalog not ready yet (%08x); opening menu in retry mode\n", status);
+        } else {
+            say("module install failed: %08x (nic inits %u)\n", status, m->stats.nic_inits);
+            return NULL;
+        }
     }
     say("disk %llu bytes, crc32 %08x\n", m->disk_size, m->disk_crc32);
     if (!reuse) {
@@ -534,6 +538,7 @@ int main(void)
         uint32_t volume;
         menu_choice_t choice = run_menu(m, g_server, &volume, error, sizeof error);
         if (choice == MENU_DASHBOARD) {
+            m->quiesce();
             HalReturnToFirmware(HalQuickRebootRoutine);
         }
         if (choice == MENU_FAILED) {
@@ -551,8 +556,10 @@ int main(void)
         say("RESULT FAIL\n");
         finish(60);
     }
-    say("launching the network disc in 3 s\n");
-    pause_seconds(3);
+    if (g_mode != MODE_MENU) {
+        say("launching the network disc in 3 s\n");
+        pause_seconds(3);
+    }
     m->quiesce();
     launch("\\Device\\CdRom0;default.xbe", NULL);
     return 0;
