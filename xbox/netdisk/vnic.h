@@ -1,13 +1,28 @@
 #pragma once
 
-// Stage 1 Virtual NIC: traps title MMIO accesses to 0xFEF00000..0xFEF00FFF via
-// IDT[0x0E] (#PF) while netdisk talks to the real nForce NIC through a private
-// MmMapIoSpace alias. Keeps titles from resetting the physical NIC or stealing
-// rings/IRQs across all XDK builds without binary-patching game code.
+// Virtual NIC (Stage 1 + Stage 2):
+// - Traps title MMIO accesses to 0xFEF00000..0xFEF00FFF via IDT[0x0E] (#PF)
+//   while netdisk drives the real nForce NIC through a private remapped PTE.
+// - Intercepts PhyInitialize / PhyGetLinkState / KeConnectInterrupt /
+//   KeDisconnectInterrupt so titles see a live 100 Mbps NIC and receive
+//   virtual IRQ 4 notifications without disturbing netdisk's DMA rings.
+// - Multiplexes title TX/RX frames (DHCP, ARP, System Link, Xbox Live/Insignia)
+//   onto the shared physical nForce NIC alongside netdisk UDP disc reads.
 
 #define VNIC_MMIO_VA 0xFEF00000u
 #define VNIC_PDE_BASE 0xC0300000u
 #define VNIC_PTE_BASE 0xC0000000u
+
+#define NVREG_IRQ_RX_ERROR  0x0001u
+#define NVREG_IRQ_RX        0x0002u
+#define NVREG_IRQ_RX_NOBUF  0x0004u
+#define NVREG_IRQ_TX_ERROR  0x0008u
+#define NVREG_IRQ_TX_OK     0x0010u
+#define NVREG_IRQ_TIMER     0x0020u
+#define NVREG_IRQ_LINK      0x0040u
+#define NVREG_IRQ_RX_FORCED 0x0080u
+#define NVREG_IRQ_TX_FORCED 0x0100u
+#define NVREG_IRQ_RX_ALL    (NVREG_IRQ_RX_ERROR | NVREG_IRQ_RX | NVREG_IRQ_RX_NOBUF | NVREG_IRQ_RX_FORCED)
 
 typedef struct {
     uint32_t edi;
@@ -25,12 +40,39 @@ typedef struct {
 } vnic_pf_frame_t;
 
 static uint32_t g_vnic_regs[256];
-static uint32_t g_vnic_irq_status;
+static volatile uint32_t g_vnic_irq_status;
+static uint32_t g_vnic_tx_head;
+static uint32_t g_vnic_rx_head;
+static uint8_t g_vnic_tx_bounce[BUF_LEN];
+
+static KINTERRUPT g_real_intr;
+static KDPC g_real_rx_dpc;
+static KDPC g_vnic_poll_dpc;
+static KDPC g_vnic_irq_dpc;
+static KTIMER g_vnic_timer;
+static ULONG g_vnic_nic_vector;
+static KIRQL g_vnic_nic_irql;
+static ULONG g_vnic_bus_level;
+static bool g_real_irq_connected;
+static volatile bool g_polling_mode;
+static volatile bool g_vnic_tx_pending;
+static volatile bool g_vnic_irq_pending;
+static PKINTERRUPT g_vnic_guest_intr;
+
 static uint32_t g_vnic_traps;
 static uint32_t g_vnic_unknown_ops;
 static uint32_t g_vnic_last_unknown_op;
 static uint32_t g_vnic_last_unknown_eip;
 static uint32_t g_vnic_last_traps_logged;
+static uint32_t g_vnic_irq_connects;
+static uint32_t g_vnic_tx_pkts;
+static uint32_t g_vnic_rx_pkts;
+static uint32_t g_vnic_rx_drops;
+static uint32_t g_vnic_guest_irqs;
+static uint32_t g_real_irqs;
+static uint32_t g_vnic_last_tx_logged;
+static uint32_t g_vnic_last_rx_logged;
+
 static bool g_vnic_active;
 static bool g_vnic_split_pde;
 static uint32_t g_vnic_saved_pde;
@@ -71,6 +113,331 @@ __asm__(
     "    jmp *_g_vnic_orig_pf\n"
 );
 
+static void vnic_schedule_irq(void)
+{
+    if (!g_vnic_active || !g_vnic_guest_intr || !g_vnic_guest_intr->Connected) {
+        return;
+    }
+    if (g_vnic_irq_status & g_vnic_regs[NvRegIrqMask >> 2]) {
+        KeInsertQueueDpc(&g_vnic_irq_dpc, NULL, NULL);
+    }
+}
+
+static void vnic_fire_guest_irq_at_dpc(void)
+{
+    if (!g_vnic_active) {
+        return;
+    }
+    PKINTERRUPT guest = g_vnic_guest_intr;
+    if (!guest || !guest->Connected || !guest->ServiceRoutine) {
+        return;
+    }
+    if (!(g_vnic_irq_status & g_vnic_regs[NvRegIrqMask >> 2])) {
+        return;
+    }
+    KIRQL old = KfRaiseIrql((KIRQL)guest->Irql);
+    guest = g_vnic_guest_intr;
+    if (guest && guest->Connected && guest->ServiceRoutine &&
+        (g_vnic_irq_status & g_vnic_regs[NvRegIrqMask >> 2])) {
+        g_vnic_guest_irqs++;
+        ((PKSERVICE_ROUTINE)guest->ServiceRoutine)(guest, guest->ServiceContext);
+    }
+    KfLowerIrql(old);
+}
+
+static VOID NTAPI vnic_irq_dpc(PKDPC dpc, PVOID ctx, PVOID a1, PVOID a2)
+{
+    (void)dpc;
+    (void)ctx;
+    (void)a1;
+    (void)a2;
+    vnic_fire_guest_irq_at_dpc();
+}
+
+static bool vnic_copy_from_phys(void *dst, uint32_t paddr, uint32_t len)
+{
+    if (!g_vnic_phys_va || !g_vnic_phys_pte || paddr >= 0x04000000u || paddr + len > 0x04000000u ||
+        paddr + len < paddr) {
+        return false;
+    }
+    uint8_t *out = (uint8_t *)dst;
+    while (len) {
+        uint32_t off = paddr & 0xFFFu;
+        uint32_t n = 4096u - off;
+        if (n > len) {
+            n = len;
+        }
+        *g_vnic_phys_pte = (paddr & ~0xFFFu) | 0x003u; // Present | RW (WB)
+        __asm__ volatile("invlpg (%0)" :: "r"(g_vnic_phys_va) : "memory");
+        memcpy(out, g_vnic_phys_va + off, n);
+        out += n;
+        paddr += n;
+        len -= n;
+    }
+    return true;
+}
+
+static bool vnic_copy_to_phys(uint32_t paddr, const void *src, uint32_t len)
+{
+    if (!g_vnic_phys_va || !g_vnic_phys_pte || paddr >= 0x04000000u || paddr + len > 0x04000000u ||
+        paddr + len < paddr) {
+        return false;
+    }
+    const uint8_t *in = (const uint8_t *)src;
+    while (len) {
+        uint32_t off = paddr & 0xFFFu;
+        uint32_t n = 4096u - off;
+        if (n > len) {
+            n = len;
+        }
+        *g_vnic_phys_pte = (paddr & ~0xFFFu) | 0x003u; // Present | RW (WB)
+        __asm__ volatile("invlpg (%0)" :: "r"(g_vnic_phys_va) : "memory");
+        memcpy(g_vnic_phys_va + off, in, n);
+        in += n;
+        paddr += n;
+        len -= n;
+    }
+    return true;
+}
+
+static void vnic_process_tx(void)
+{
+    if (!g_vnic_active || !g_real_nic || !g_vnic_phys_va || !nic_is_ours()) {
+        return;
+    }
+    if (!(g_vnic_regs[NvRegTransmitterControl >> 2] & NVREG_XMITCTL_START)) {
+        return;
+    }
+    uint32_t tx_phys = g_vnic_regs[NvRegTxRingPhysAddr >> 2];
+    uint32_t ring_sz = g_vnic_regs[NvRegRingSizes >> 2];
+    uint32_t tx_count = (ring_sz & 0xFFFFu) + 1u;
+    if (!tx_phys || tx_phys >= 0x04000000u || tx_count == 0 || tx_count > 512u ||
+        tx_phys + tx_count * (uint32_t)sizeof(descriptor_t) > 0x04000000u) {
+        return;
+    }
+    if (g_vnic_tx_head >= tx_count) {
+        g_vnic_tx_head = 0;
+    }
+
+    bool completed = false;
+    for (uint32_t budget = 0; budget < tx_count; budget++) {
+        uint32_t start = g_vnic_tx_head;
+        descriptor_t first_d;
+        if (!vnic_copy_from_phys(&first_d, tx_phys + start * 8u, 8u) || !(first_d.flags & NV_TX_VALID)) {
+            break;
+        }
+        uint32_t idx = start;
+        uint32_t total = 0;
+        uint32_t segs = 0;
+        bool last_found = false;
+        bool bad_chain = false;
+        while (segs < 32u && segs < tx_count) {
+            descriptor_t d;
+            if (!vnic_copy_from_phys(&d, tx_phys + idx * 8u, 8u) || !(d.flags & NV_TX_VALID)) {
+                break;
+            }
+            uint32_t seg_len = (uint32_t)d.length + 1u;
+            if (seg_len > BUF_LEN || total + seg_len > 1536u ||
+                !vnic_copy_from_phys(g_vnic_tx_bounce + total, d.paddr, seg_len)) {
+                bad_chain = true;
+            } else {
+                total += seg_len;
+            }
+            segs++;
+            idx = (idx + 1u) % tx_count;
+            if (d.flags & NV_TX_LASTPACKET) {
+                last_found = true;
+                break;
+            }
+        }
+        if (!last_found) {
+            break;
+        }
+        if (!bad_chain && total >= 14u && total <= 1536u) {
+            tx_send_frame(g_vnic_tx_bounce, total);
+            g_vnic_tx_pkts++;
+        }
+        for (uint32_t s = 0; s < segs; s++) {
+            uint32_t di = (start + s) % tx_count;
+            descriptor_t d;
+            if (vnic_copy_from_phys(&d, tx_phys + di * 8u, 8u)) {
+                d.flags &= (uint16_t)~NV_TX_VALID;
+                vnic_copy_to_phys(tx_phys + di * 8u + 6u, &d.flags, 2u);
+            }
+        }
+        __asm__ volatile("" ::: "memory");
+        g_vnic_tx_head = idx;
+        completed = true;
+    }
+
+    if (completed) {
+        g_vnic_irq_status |= NVREG_IRQ_TX_OK;
+        vnic_fire_guest_irq_at_dpc();
+    }
+}
+
+static VOID NTAPI vnic_poll_dpc(PKDPC dpc, PVOID ctx, PVOID a1, PVOID a2)
+{
+    (void)dpc;
+    (void)ctx;
+    (void)a1;
+    (void)a2;
+    if (!g_vnic_active) {
+        return;
+    }
+    if (g_vnic_tx_pending) {
+        g_vnic_tx_pending = false;
+        vnic_process_tx();
+    }
+    if (g_vnic_irq_pending || (g_vnic_irq_status & g_vnic_regs[NvRegIrqMask >> 2])) {
+        g_vnic_irq_pending = false;
+        vnic_fire_guest_irq_at_dpc();
+    }
+}
+
+static bool vnic_rx_ready(void)
+{
+    if (!g_vnic_active || !g_vnic_guest_intr || !g_vnic_guest_intr->Connected) {
+        return false;
+    }
+    return (g_vnic_regs[NvRegReceiverControl >> 2] & NVREG_RCVCTL_START) != 0 &&
+           g_vnic_regs[NvRegRxRingPhysAddr >> 2] != 0;
+}
+
+static void vnic_deliver_rx(const uint8_t *frame, uint32_t length)
+{
+    if (!g_vnic_active || length < 14u || length > 1536u) {
+        return;
+    }
+    if (!(g_vnic_regs[NvRegReceiverControl >> 2] & NVREG_RCVCTL_START)) {
+        return;
+    }
+    uint32_t rx_phys = g_vnic_regs[NvRegRxRingPhysAddr >> 2];
+    uint32_t ring_sz = g_vnic_regs[NvRegRingSizes >> 2];
+    uint32_t rx_count = ((ring_sz >> 16) & 0xFFFFu) + 1u;
+    if (!rx_phys || rx_phys >= 0x04000000u || rx_count == 0 || rx_count > 512u ||
+        rx_phys + rx_count * (uint32_t)sizeof(descriptor_t) > 0x04000000u) {
+        return;
+    }
+
+    KIRQL old = KeRaiseIrqlToDpcLevel();
+    if (g_vnic_rx_head >= rx_count) {
+        g_vnic_rx_head = 0;
+    }
+    uint32_t desc_phys = rx_phys + g_vnic_rx_head * 8u;
+    descriptor_t d;
+    if (!vnic_copy_from_phys(&d, desc_phys, 8u)) {
+        KfLowerIrql(old);
+        return;
+    }
+    if (!(d.flags & NV_RX_AVAIL)) {
+        g_vnic_rx_drops++;
+        g_vnic_irq_status |= NVREG_IRQ_RX_NOBUF;
+        vnic_schedule_irq();
+        KfLowerIrql(old);
+        return;
+    }
+    uint32_t cap = (uint32_t)d.length + 1u;
+    if (length <= cap && vnic_copy_to_phys(d.paddr, frame, length)) {
+        uint16_t out_len = (uint16_t)length;
+        uint16_t out_flags = NV_RX_DESCRIPTORVALID;
+        vnic_copy_to_phys(desc_phys + 4u, &out_len, 2u);
+        __asm__ volatile("" ::: "memory");
+        vnic_copy_to_phys(desc_phys + 6u, &out_flags, 2u);
+        __asm__ volatile("" ::: "memory");
+        g_vnic_rx_head = (g_vnic_rx_head + 1u) % rx_count;
+        g_vnic_rx_pkts++;
+        g_vnic_irq_status |= NVREG_IRQ_RX;
+        vnic_schedule_irq();
+    }
+    KfLowerIrql(old);
+}
+
+static BOOLEAN NTAPI netdisk_real_isr(PKINTERRUPT intr, PVOID ctx)
+{
+    (void)intr;
+    (void)ctx;
+    if (!g_real_nic) {
+        return FALSE;
+    }
+    uint32_t st = REG(NvRegIrqStatus);
+    if (!st) {
+        return FALSE;
+    }
+    REG(NvRegIrqMask) = 0;
+    REG(NvRegIrqStatus) = st;
+    g_real_irqs++;
+    if (!g_polling_mode) {
+        KeInsertQueueDpc(&g_real_rx_dpc, NULL, NULL);
+    }
+    return TRUE;
+}
+
+static VOID NTAPI netdisk_rx_dpc(PKDPC dpc, PVOID ctx, PVOID a1, PVOID a2)
+{
+    (void)dpc;
+    (void)ctx;
+    (void)a1;
+    (void)a2;
+    if (g_polling_mode || !g_real_nic || !nic_is_ours()) {
+        return;
+    }
+    poll_rx(NULL);
+    if (!g_polling_mode && g_real_irq_connected && g_real_nic && nic_is_ours()) {
+        REG(NvRegIrqMask) = NVREG_IRQ_RX_ALL;
+    }
+}
+
+static void vnic_enter_poll(void)
+{
+    KIRQL old = KeRaiseIrqlToDpcLevel();
+    g_polling_mode = true;
+    if (g_real_nic) {
+        REG(NvRegIrqMask) = 0;
+        REG(NvRegIrqStatus) = REG(NvRegIrqStatus);
+    }
+    KfLowerIrql(old);
+}
+
+static void vnic_leave_poll(void)
+{
+    KIRQL old = KeRaiseIrqlToDpcLevel();
+    if (g_real_nic && nic_is_ours()) {
+        poll_rx(NULL);
+    }
+    g_polling_mode = false;
+    if (g_real_irq_connected && g_real_nic && nic_is_ours()) {
+        REG(NvRegIrqStatus) = REG(NvRegIrqStatus);
+        REG(NvRegIrqMask) = NVREG_IRQ_RX_ALL;
+    }
+    KfLowerIrql(old);
+}
+
+static BOOLEAN NTAPI hook_ke_connect_interrupt(PKINTERRUPT intr)
+{
+    if (g_vnic_active && g_real_irq_connected && intr && intr != &g_real_intr &&
+        intr->BusInterruptLevel == g_vnic_bus_level) {
+        g_vnic_guest_intr = intr;
+        intr->Connected = TRUE;
+        g_vnic_irq_connects++;
+        vnic_schedule_irq();
+        return TRUE;
+    }
+    return KeConnectInterrupt(intr);
+}
+
+static BOOLEAN NTAPI hook_ke_disconnect_interrupt(PKINTERRUPT intr)
+{
+    if (intr && intr == g_vnic_guest_intr) {
+        KIRQL old = KeRaiseIrqlToDpcLevel();
+        g_vnic_guest_intr = NULL;
+        intr->Connected = FALSE;
+        KfLowerIrql(old);
+        return TRUE;
+    }
+    return KeDisconnectInterrupt(intr);
+}
+
 static uint32_t vnic_reg_read32(uint32_t off)
 {
     off &= 0x3FCu;
@@ -96,6 +463,8 @@ static void vnic_reset_regs(void)
 {
     memset(g_vnic_regs, 0, sizeof g_vnic_regs);
     g_vnic_irq_status = 0;
+    g_vnic_tx_head = 0;
+    g_vnic_rx_head = 0;
     g_vnic_regs[NvRegMacAddrA >> 2] = (uint32_t)netdisk.client_mac[0] | ((uint32_t)netdisk.client_mac[1] << 8) |
                                       ((uint32_t)netdisk.client_mac[2] << 16) | ((uint32_t)netdisk.client_mac[3] << 24);
     g_vnic_regs[NvRegMacAddrB >> 2] = (uint32_t)netdisk.client_mac[4] | ((uint32_t)netdisk.client_mac[5] << 8);
@@ -108,8 +477,22 @@ static void vnic_reg_write32(uint32_t off, uint32_t val)
     case NvRegIrqStatus:
         g_vnic_irq_status &= ~val;
         break;
+    case NvRegIrqMask:
+        g_vnic_regs[off >> 2] = val;
+        if (val & g_vnic_irq_status) {
+            g_vnic_irq_pending = true;
+        }
+        break;
     case NvRegMIIStatus:
         g_vnic_regs[off >> 2] &= ~val;
+        break;
+    case NvRegTxRingPhysAddr:
+        g_vnic_regs[off >> 2] = val;
+        g_vnic_tx_head = 0;
+        break;
+    case NvRegRxRingPhysAddr:
+        g_vnic_regs[off >> 2] = val;
+        g_vnic_rx_head = 0;
         break;
     case NvRegTxRxControl:
         if (val & NVREG_TXRXCTL_RESET) {
@@ -119,6 +502,9 @@ static void vnic_reg_write32(uint32_t off, uint32_t val)
             g_vnic_regs[off >> 2] = val | NVREG_TXRXCTL_IDLE;
         } else {
             g_vnic_regs[off >> 2] = val;
+            if (val & NVREG_TXRXCTL_KICK) {
+                g_vnic_tx_pending = true;
+            }
         }
         break;
     default:
@@ -489,10 +875,46 @@ static void vnic_flush_tlb(void)
     __asm__ volatile("invlpg (%0)" :: "r"(VNIC_MMIO_VA) : "memory");
     __asm__ volatile("mov %%cr4, %0" : "=r"(cr4) :: "memory");
     if (cr4 & 0x80u) {
-        // Toggle CR4.PGE to also evict any Global 4 MiB TLB entries.
         __asm__ volatile("mov %0, %%cr4\n mov %1, %%cr4" :: "r"(cr4 & ~0x80u), "r"(cr4) : "memory");
     } else {
         __asm__ volatile("mov %%cr3, %0\n mov %0, %%cr3" : "=r"(cr3) :: "memory");
+    }
+}
+
+static void vnic_real_irq_enable(bool enable)
+{
+    if (enable) {
+        if (g_real_irq_connected || !g_real_nic) {
+            return;
+        }
+        REG(NvRegIrqMask) = 0;
+        REG(NvRegIrqStatus) = REG(NvRegIrqStatus);
+        KeInitializeDpc(&g_real_rx_dpc, netdisk_rx_dpc, NULL);
+        KeInitializeDpc(&g_vnic_poll_dpc, vnic_poll_dpc, NULL);
+        KeInitializeDpc(&g_vnic_irq_dpc, vnic_irq_dpc, NULL);
+        KeInitializeTimerEx(&g_vnic_timer, NotificationTimer);
+        g_vnic_nic_vector = HalGetInterruptVector(4, &g_vnic_nic_irql);
+        KeInitializeInterrupt(&g_real_intr, netdisk_real_isr, NULL,
+                              g_vnic_nic_vector, g_vnic_nic_irql, LevelSensitive, FALSE);
+        g_vnic_bus_level = g_real_intr.BusInterruptLevel;
+        if (KeConnectInterrupt(&g_real_intr)) {
+            g_real_irq_connected = true;
+            LARGE_INTEGER due = {.QuadPart = -10000LL};
+            KeSetTimerEx(&g_vnic_timer, due, 1, &g_vnic_poll_dpc);
+        }
+    } else {
+        if (g_real_nic) {
+            REG(NvRegIrqMask) = 0;
+            REG(NvRegIrqStatus) = REG(NvRegIrqStatus);
+        }
+        g_vnic_guest_intr = NULL;
+        g_vnic_tx_pending = false;
+        g_vnic_irq_pending = false;
+        if (g_real_irq_connected) {
+            KeCancelTimer(&g_vnic_timer);
+            KeDisconnectInterrupt(&g_real_intr);
+            g_real_irq_connected = false;
+        }
     }
 }
 
@@ -519,15 +941,25 @@ static void vnic_trap_enable(bool enable)
         g_vnic_last_unknown_op = 0;
         g_vnic_last_unknown_eip = 0;
         g_vnic_last_traps_logged = 0;
+        g_vnic_irq_connects = 0;
+        g_vnic_tx_pkts = 0;
+        g_vnic_rx_pkts = 0;
+        g_vnic_rx_drops = 0;
+        g_vnic_guest_irqs = 0;
+        g_real_irqs = 0;
+        g_vnic_last_tx_logged = 0;
+        g_vnic_last_rx_logged = 0;
+        g_vnic_guest_intr = NULL;
 
-        // Precompute PT physical address and install IDT[0x0E] before cli/unmap
-        // so store_page (MmMapIoSpace) runs at normal IRQL with IF=1.
+        // Precompute PT physical address, connect real IRQ 4 (masked), and
+        // install IDT[0x0E] before cli/unmap so all kernel calls run at IF=1.
         uint32_t pt_phys = MmGetPhysicalAddress(g_vnic_pt);
         g_vnic_pt_phys = pt_phys;
         if (pt_phys & 0xFFFu) {
             g_vnic_enable_rc = 3;
             return;
         }
+        vnic_real_irq_enable(true);
         g_vnic_orig_pf = vnic_get_idt_pf();
         vnic_set_idt_pf((uint32_t)vnic_pf_stub);
 
@@ -563,6 +995,7 @@ static void vnic_trap_enable(bool enable)
             __asm__ volatile("sti" ::: "memory");
         }
     } else {
+        vnic_real_irq_enable(false);
         uint32_t eflags;
         __asm__ volatile("pushfl; popl %0; cli" : "=r"(eflags) :: "memory");
         if (g_vnic_split_pde) {

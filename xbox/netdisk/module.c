@@ -10,6 +10,9 @@
 #define NIC_PHYS_BASE 0xFEF00000u
 static volatile uint8_t *g_real_nic;
 static uint32_t g_real_nic_saved_pte;
+static uint8_t *g_vnic_phys_va;
+static volatile uint32_t *g_vnic_phys_pte;
+static uint32_t g_vnic_phys_saved_pte;
 static uint32_t g_vnic_pt[1024] __attribute__((aligned(4096)));
 #define REG(offset) (*(volatile uint32_t *)(g_real_nic + (offset)))
 
@@ -85,7 +88,7 @@ enum {
 #define NV_RX_AVAIL (1 << 15)
 
 #define RX_COUNT 48
-#define TX_COUNT 4
+#define TX_COUNT 8
 #define BUF_LEN 2048
 
 typedef struct __attribute__((packed)) {
@@ -329,6 +332,20 @@ static bool ensure_real_nic_map(void)
         *pte_ptr = NIC_PHYS_BASE | 0x01Bu; // Present | RW | PWT | PCD
         __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory");
         g_real_nic = (volatile uint8_t *)va;
+        // Allocate a second 4 KiB system PTE window for arbitrary physical RAM
+        // access (guest TX/RX rings and packet buffers from virtual pools).
+        uint32_t pva = (uint32_t)MmMapIoSpace(dummy_phys, 0x1000u, PAGE_READWRITE);
+        if (pva) {
+            volatile uint32_t *ppde = (volatile uint32_t *)(0xC0300000u + (pva >> 22) * 4u);
+            if ((*ppde & 1u) && !(*ppde & 0x80u)) {
+                volatile uint32_t *ppte = (volatile uint32_t *)(0xC0000000u + (pva >> 12) * 4u);
+                g_vnic_phys_saved_pte = *ppte;
+                g_vnic_phys_pte = ppte;
+                g_vnic_phys_va = (uint8_t *)pva;
+            } else {
+                MmUnmapIoSpace((PVOID)pva, 0x1000u);
+            }
+        }
         return true;
     }
     MmUnmapIoSpace((PVOID)va, 0x1000u);
@@ -338,6 +355,16 @@ static bool ensure_real_nic_map(void)
 
 static void unmap_real_nic(void)
 {
+    if (g_vnic_phys_va) {
+        if (g_vnic_phys_pte && g_vnic_phys_saved_pte) {
+            *g_vnic_phys_pte = g_vnic_phys_saved_pte;
+            __asm__ volatile("invlpg (%0)" :: "r"(g_vnic_phys_va) : "memory");
+        }
+        MmUnmapIoSpace((PVOID)g_vnic_phys_va, 0x1000u);
+        g_vnic_phys_va = NULL;
+        g_vnic_phys_pte = NULL;
+        g_vnic_phys_saved_pte = 0;
+    }
     if (!g_real_nic) {
         return;
     }
@@ -359,7 +386,7 @@ static bool nic_is_ours(void)
     }
     return REG(NvRegRxRingPhysAddr) == MmGetPhysicalAddress((PVOID)g_rx_ring) &&
            REG(NvRegTxRingPhysAddr) == MmGetPhysicalAddress((PVOID)g_tx_ring) &&
-           (REG(NvRegReceiverControl) & NVREG_RCVCTL_START) && REG(NvRegIrqMask) == 0;
+           (REG(NvRegReceiverControl) & NVREG_RCVCTL_START) && (REG(NvRegIrqMask) & ~0x0087u) == 0;
 }
 
 static void rx_give(uint32_t index)
@@ -468,24 +495,22 @@ static bool nic_init(void)
     return true;
 }
 
-static uint8_t *tx_buffer(void)
+static bool tx_send_frame(const uint8_t *frame, uint32_t length)
 {
+    if (!g_real_nic || length == 0 || length > BUF_LEN) {
+        return false;
+    }
+    KIRQL old = KeRaiseIrqlToDpcLevel();
     uint32_t i = g_tx_next;
     for (uint32_t waited = 0; g_tx_ring[i].flags & NV_TX_VALID; waited++) {
         stall_us(10);
         if (waited > 20000) {
-            trace("tx: slot stuck, flags", i << 16 | g_tx_ring[i].flags);
             g_tx_ring[i].flags = 0;
             break;
         }
         REG(NvRegTxRxControl) = NVREG_TXRXCTL_KICK;
     }
-    return g_tx_buffers[i];
-}
-
-static void tx_send(uint32_t length)
-{
-    uint32_t i = g_tx_next;
+    memcpy(g_tx_buffers[i], frame, length);
     if (length < 60) {
         memset(g_tx_buffers[i] + length, 0, 60 - length);
         length = 60;
@@ -497,6 +522,8 @@ static void tx_send(uint32_t length)
     __asm__ volatile("" ::: "memory");
     g_tx_next = (i + 1) % TX_COUNT;
     REG(NvRegTxRxControl) = NVREG_TXRXCTL_KICK;
+    KfLowerIrql(old);
+    return true;
 }
 
 static void eth_header(uint8_t *frame, const uint8_t *dst, uint16_t type)
@@ -511,7 +538,7 @@ static void send_arp(uint16_t op, const uint8_t *target_mac, uint32_t target_ip)
 {
     static const uint8_t broadcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
     static const uint8_t zero[6] = {0};
-    uint8_t *f = tx_buffer();
+    uint8_t f[60];
     eth_header(f, op == 1 ? broadcast : target_mac, 0x0806);
     uint8_t *a = f + 14;
     a[0] = 0, a[1] = 1, a[2] = 0x08, a[3] = 0, a[4] = 6, a[5] = 4, a[6] = 0, a[7] = (uint8_t)op;
@@ -519,7 +546,7 @@ static void send_arp(uint16_t op, const uint8_t *target_mac, uint32_t target_ip)
     memcpy(a + 14, &netdisk.client_ip, 4);
     memcpy(a + 18, op == 1 ? zero : target_mac, 6);
     memcpy(a + 24, &target_ip, 4);
-    tx_send(14 + 28);
+    tx_send_frame(f, 14 + 28);
 }
 
 static uint16_t ip_checksum(const uint8_t *p, uint32_t length)
@@ -537,7 +564,10 @@ static uint16_t ip_checksum(const uint8_t *p, uint32_t length)
 static void send_udp(uint32_t op, uint32_t id, uint32_t length, uint64_t offset, uint32_t volume,
                      const uint8_t *extra, uint32_t extra_length)
 {
-    uint8_t *f = tx_buffer();
+    if (extra_length > 240) {
+        extra_length = 240;
+    }
+    uint8_t f[320];
     eth_header(f, netdisk.server_mac, 0x0800);
     uint8_t *ip = f + 14;
     uint16_t total = (uint16_t)(20 + 8 + NLU2_REQUEST_SIZE + extra_length);
@@ -562,7 +592,7 @@ static void send_udp(uint32_t op, uint32_t id, uint32_t length, uint64_t offset,
     put_le32(m + 20, (uint32_t)(offset >> 32));
     put_le32(m + 24, volume);
     memcpy(m + NLU2_REQUEST_SIZE, extra, extra_length);
-    tx_send(14 + total);
+    tx_send_frame(f, 14 + total);
 }
 
 static void send_request(uint32_t op, uint32_t id, uint32_t length, uint64_t offset, uint32_t volume)
@@ -617,6 +647,8 @@ static bool store_page(uint8_t *destination, const uint8_t *data, uint32_t lengt
 }
 
 #define KERNEL_BASE 0x80010000u
+#define ORDINAL_KE_CONNECT_INTERRUPT 98
+#define ORDINAL_KE_DISCONNECT_INTERRUPT 100
 #define ORDINAL_PHY_GET_LINK_STATE 252
 #define ORDINAL_PHY_INITIALIZE 253
 
@@ -659,22 +691,29 @@ static void patch_kernel_init_section(bool hide)
     }
 }
 
-// Report the Ethernet PHY as disconnected to titles so XNet aborts NvnInit before
-// connecting a competing NIC ISR or reprogramming the MAC while netdisk owns the NIC.
+static void poll_rx(transfer_t *t);
+
+#include "vnic.h"
+
 static NTSTATUS NTAPI hook_phy_initialize(BOOLEAN force_reset, PVOID parameter)
 {
     (void)force_reset;
     (void)parameter;
+    if (g_vnic_active && g_real_irq_connected) {
+        return STATUS_SUCCESS;
+    }
     return ND_STATUS_DEVICE_NOT_CONNECTED;
 }
 
 static DWORD NTAPI hook_phy_get_link_state(BOOLEAN update)
 {
     (void)update;
+    if (g_vnic_active && g_real_irq_connected) {
+        return g_link ? g_link
+                      : (XNET_ETHERNET_LINK_ACTIVE | XNET_ETHERNET_LINK_100MBPS | XNET_ETHERNET_LINK_FULL_DUPLEX);
+    }
     return 0;
 }
-
-#include "vnic.h"
 
 static void hook_title_compat(bool enable)
 {
@@ -683,16 +722,23 @@ static void hook_title_compat(bool enable)
         if (ensure_real_nic_map()) {
             vnic_trap_enable(true);
         }
+        if (!g_hooked) {
+            set_export(ORDINAL_PHY_INITIALIZE, (void *)hook_phy_initialize);
+            set_export(ORDINAL_PHY_GET_LINK_STATE, (void *)hook_phy_get_link_state);
+            set_export(ORDINAL_KE_CONNECT_INTERRUPT, (void *)hook_ke_connect_interrupt);
+            set_export(ORDINAL_KE_DISCONNECT_INTERRUPT, (void *)hook_ke_disconnect_interrupt);
+            g_hooked = true;
+        }
     } else {
+        if (g_hooked) {
+            set_export(ORDINAL_PHY_INITIALIZE, (void *)PhyInitialize);
+            set_export(ORDINAL_PHY_GET_LINK_STATE, (void *)PhyGetLinkState);
+            set_export(ORDINAL_KE_CONNECT_INTERRUPT, (void *)KeConnectInterrupt);
+            set_export(ORDINAL_KE_DISCONNECT_INTERRUPT, (void *)KeDisconnectInterrupt);
+            g_hooked = false;
+        }
         vnic_trap_enable(false);
     }
-    if (enable == g_hooked) {
-        return;
-    }
-
-    set_export(ORDINAL_PHY_INITIALIZE, enable ? (void *)hook_phy_initialize : (void *)PhyInitialize);
-    set_export(ORDINAL_PHY_GET_LINK_STATE, enable ? (void *)hook_phy_get_link_state : (void *)PhyGetLinkState);
-    g_hooked = enable;
 }
 
 static bool transfer_store(transfer_t *t, uint32_t at, const uint8_t *data, uint32_t length)
@@ -727,10 +773,33 @@ static void handle_arp(const uint8_t *a)
         memcpy(netdisk.server_mac, a + 8, 6);
         g_server_mac_known = true;
     }
-    if (op == 1 && target_ip == netdisk.client_ip) {
+    if (op == 1 && target_ip == netdisk.client_ip && (!vnic_rx_ready() || sender_ip == netdisk.server_ip)) {
         send_arp(2, a + 8, sender_ip);
         netdisk.stats.arp_replies++;
     }
+}
+
+static bool is_netdisk_udp(const uint8_t *f, uint32_t length)
+{
+    if (length < 14 + 20 + 8 || !mac_equal(f, netdisk.client_mac)) {
+        return false;
+    }
+    const uint8_t *ip = f + 14;
+    if ((ip[0] >> 4) != 4 || ip[9] != 17) {
+        return false;
+    }
+    uint32_t header = (ip[0] & 0x0f) * 4u;
+    if (header < 20 || 14 + header + 8 > length || (ip[6] & 0x3f) || ip[7]) {
+        return false;
+    }
+    uint32_t src;
+    memcpy(&src, ip + 12, 4);
+    if (src != netdisk.server_ip) {
+        return false;
+    }
+    const uint8_t *udp = ip + header;
+    return be16(*(const uint16_t *)udp) == netdisk.server_port &&
+           be16(*(const uint16_t *)(udp + 2)) == netdisk.client_port;
 }
 
 static void handle_udp(const uint8_t *ip, uint32_t length, transfer_t *t)
@@ -800,11 +869,13 @@ static void poll_rx(transfer_t *t)
             }
             const uint8_t *f = g_rx_buffers[g_rx_head];
             uint16_t type = (uint16_t)(f[12] << 8 | f[13]);
-            if (type == 0x0806 && length >= 14 + 28) {
-                handle_arp(f + 14);
-            } else if (type == 0x0800 && length >= 14 + 20 && f[14 + 9] == 17 &&
-                       mac_equal(f, netdisk.client_mac)) {
+            if (type == 0x0800 && is_netdisk_udp(f, length)) {
                 handle_udp(f + 14, length - 14, t);
+            } else {
+                if (type == 0x0806 && length >= 14 + 28) {
+                    handle_arp(f + 14);
+                }
+                vnic_deliver_rx(f, length);
             }
         } else {
             netdisk.stats.rx_dropped++;
@@ -837,9 +908,12 @@ static bool ensure_nic(void)
 
 static int32_t transfer_run(transfer_t *t, uint32_t op, uint64_t offset)
 {
+    vnic_enter_poll();
     if (!ensure_nic()) {
+        vnic_leave_poll();
         return ND_STATUS_DEVICE_NOT_CONNECTED;
     }
+    int32_t result = STATUS_SUCCESS;
     t->id = ++g_request_id;
     ULONG start = now_ms();
     ULONG wait = (op == NLU2_OP_SET_PATCH) ? 500 : 20;
@@ -849,18 +923,22 @@ static int32_t transfer_run(transfer_t *t, uint32_t op, uint64_t offset)
     for (;;) {
         poll_rx(t);
         if (t->status_set) {
-            return t->status == ND_STATUS_INVALID_USER_BUFFER ? t->status : ND_STATUS_IO_DEVICE_ERROR;
+            result = t->status == ND_STATUS_INVALID_USER_BUFFER ? t->status : ND_STATUS_IO_DEVICE_ERROR;
+            break;
         }
         if (t->received_bytes == t->length) {
-            return STATUS_SUCCESS;
+            result = STATUS_SUCCESS;
+            break;
         }
         ULONG now = now_ms();
         if (now - sent >= wait) {
             if (t->timeout_ms && now - start > t->timeout_ms) {
-                return ND_STATUS_IO_TIMEOUT;
+                result = ND_STATUS_IO_TIMEOUT;
+                break;
             }
             if (!nic_is_ours() && !ensure_nic()) {
-                return ND_STATUS_DEVICE_NOT_CONNECTED;
+                result = ND_STATUS_DEVICE_NOT_CONNECTED;
+                break;
             }
             trace("resend: offset", (uint32_t)offset);
             REG(NvRegTxRxControl) = NVREG_TXRXCTL_GET;
@@ -875,6 +953,8 @@ static int32_t transfer_run(transfer_t *t, uint32_t op, uint64_t offset)
             sent = now_ms();
         }
     }
+    vnic_leave_poll();
+    return result;
 }
 
 static void release_nic(void)
@@ -882,6 +962,7 @@ static void release_nic(void)
     if (!nic_is_ours()) {
         return;
     }
+    REG(NvRegIrqMask) = 0;
     nic_stop();
     REG(NvRegLinkSpeed) = 0;
     REG(NvRegTxRingPhysAddr) = 0;
@@ -1038,18 +1119,28 @@ static void process_read(PIRP irp)
         trace("read: status", (uint32_t)status);
     }
     if (g_boot_reads == 1) {
-        trace("vnic: real_nic", (uint32_t)g_real_nic);
-        trace("vnic: rc", g_vnic_enable_rc);
-        trace("vnic: pde", g_vnic_saved_pde);
-        trace("vnic: pt_phys", g_vnic_pt_phys);
-        trace("vnic: orig_pf", g_vnic_orig_pf);
+        trace("vnic: active", g_vnic_active ? (g_vnic_enable_rc | (g_real_irq_connected ? 0x100u : 0u)) : g_vnic_enable_rc);
     }
-    if (g_vnic_traps && g_vnic_traps != g_vnic_last_traps_logged) {
-        g_vnic_last_traps_logged = g_vnic_traps;
-        trace("vnic: traps", g_vnic_traps);
+    if ((g_vnic_irq_connects && !g_vnic_last_traps_logged) ||
+        (g_vnic_tx_pkts && !g_vnic_last_tx_logged) ||
+        (g_vnic_rx_pkts && !g_vnic_last_rx_logged) ||
+        g_vnic_unknown_ops) {
+        if (g_vnic_irq_connects && !g_vnic_last_traps_logged) {
+            g_vnic_last_traps_logged = g_vnic_traps ? g_vnic_traps : 1u;
+            trace("vnic: connected, traps", g_vnic_traps);
+        }
+        if (g_vnic_tx_pkts && !g_vnic_last_tx_logged) {
+            g_vnic_last_tx_logged = g_vnic_tx_pkts;
+            trace("vnic: first tx", g_vnic_tx_pkts);
+        }
+        if (g_vnic_rx_pkts && !g_vnic_last_rx_logged) {
+            g_vnic_last_rx_logged = g_vnic_rx_pkts;
+            trace("vnic: first rx", g_vnic_rx_pkts);
+        }
         if (g_vnic_unknown_ops) {
             trace("vnic: unknown op", g_vnic_last_unknown_op);
             trace("vnic: unknown eip", g_vnic_last_unknown_eip);
+            g_vnic_unknown_ops = 0;
         }
     }
     unlock();
@@ -1333,8 +1424,16 @@ void __cdecl netdisk_boot(void)
     netdisk.stats.boots++;
     g_real_nic = NULL;
     g_real_nic_saved_pte = 0;
+    g_vnic_phys_va = NULL;
+    g_vnic_phys_pte = NULL;
+    g_vnic_phys_saved_pte = 0;
     g_vnic_active = false;
     g_vnic_orig_pf = 0;
+    g_real_irq_connected = false;
+    g_vnic_guest_intr = NULL;
+    g_polling_mode = false;
+    g_vnic_tx_pending = false;
+    g_vnic_irq_pending = false;
     g_cheat_active = false;
     g_cheat_logged = false;
     hook_title_compat(false);
