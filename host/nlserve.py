@@ -311,7 +311,7 @@ def igdb_credentials(path):
     return (client_id, secret) if client_id and secret else None
 
 
-def library_signature(folders, image_files_fn, cheat_folders=()):
+def library_signature(folders, image_files_fn, cheat_folders=(), overrides_path=None):
     sig = []
     for path in image_files_fn(folders):
         try:
@@ -330,6 +330,12 @@ def library_signature(folders, image_files_fn, cheat_folders=()):
                 except OSError:
                     continue
                 sig.append(("cheat", str(path), st.st_mtime_ns, st.st_size))
+    if overrides_path is not None and overrides_path.is_file():
+        try:
+            st = overrides_path.stat()
+            sig.append(("overrides", str(overrides_path), st.st_mtime_ns, st.st_size))
+        except OSError:
+            pass
     return sig
 
 
@@ -337,8 +343,11 @@ def make_library_controllers(folders, metadata, log, cheat_folders=(), min_refre
     import cheats
     import library
 
+    lock = threading.Lock()
+    overrides_path = getattr(metadata, "overrides_path", None)
     state = {
         "sig": None,
+        "games": [],
         "base_discs": {},
         "game_cheats": {},
         "patch_cache": {},
@@ -347,24 +356,26 @@ def make_library_controllers(folders, metadata, log, cheat_folders=(), min_refre
     }
 
     def load_into(volumes):
-        games = library.scan(folders, metadata, log, previous=state["game_cache"])
-        by_title = cheats.scan_cheats(cheat_folders, log) if cheat_folders else {}
-        if activity is not None and activity.get("playing"):
-            log({"event": "library-reload-deferred", "reason": "game-active"})
-            return None
-        cache = getattr(metadata, "cache", None)
-        library.assign_volumes(games, cache / "volumes.json" if cache else None)
-        new_vols = library_volumes(games, library.catalog(games), by_title)
-        stale = [k for k in list(volumes.keys()) if k not in new_vols]
-        volumes.update(new_vols)
-        for k in stale:
-            volumes.pop(k, None)
-        state["base_discs"] = {g.volume: g.disc for g in games}
-        state["game_cheats"] = {g.volume: by_title.get(g.title_id, []) for g in games}
-        state["patch_cache"] = {}
-        state["sig"] = library_signature(folders, library.image_files, cheat_folders)
-        state["last_check"] = time.monotonic()
-        return games
+        with lock:
+            games = library.scan(folders, metadata, log, previous=state["game_cache"])
+            by_title = cheats.scan_cheats(cheat_folders, log) if cheat_folders else {}
+            if activity is not None and activity.get("playing"):
+                log({"event": "library-reload-deferred", "reason": "game-active"})
+                return None
+            cache = getattr(metadata, "cache", None)
+            library.assign_volumes(games, cache / "volumes.json" if cache else None)
+            new_vols = library_volumes(games, library.catalog(games), by_title)
+            stale = [k for k in list(volumes.keys()) if k not in new_vols]
+            volumes.update(new_vols)
+            for k in stale:
+                volumes.pop(k, None)
+            state["games"] = list(games)
+            state["base_discs"] = {g.volume: g.disc for g in games}
+            state["game_cheats"] = {g.volume: by_title.get(g.title_id, []) for g in games}
+            state["patch_cache"] = {}
+            state["sig"] = library_signature(folders, library.image_files, cheat_folders, overrides_path)
+            state["last_check"] = time.monotonic()
+            return games
 
     def refresh(volumes):
         if activity is not None and activity.get("playing"):
@@ -372,7 +383,7 @@ def make_library_controllers(folders, metadata, log, cheat_folders=(), min_refre
         now = time.monotonic()
         if min_refresh_interval and now - state["last_check"] < min_refresh_interval:
             return False
-        sig = library_signature(folders, library.image_files, cheat_folders)
+        sig = library_signature(folders, library.image_files, cheat_folders, overrides_path)
         state["last_check"] = time.monotonic()
         if sig == state["sig"]:
             return False
@@ -401,6 +412,7 @@ def make_library_controllers(folders, metadata, log, cheat_folders=(), min_refre
              "patched": disc is not base})
         return disc
 
+    load_into.get_games = lambda: list(state["games"])
     return load_into, refresh, patch_handler
 
 
@@ -458,6 +470,8 @@ def main(argv=None):
                         help="folder of per-game .json/.ips/.bps cheats and XBE patches (repeatable)")
     parser.add_argument("--bind", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=37100)
+    parser.add_argument("--web-port", type=int, default=0,
+                        help="serve the metadata search & override web UI on this TCP port (0 disables)")
     parser.add_argument("--log", type=Path, help="also append JSON lines to this file")
     parser.add_argument("--trace", action="store_true", help="log every successful request")
     parser.add_argument("--metadata-cache", type=Path, help="game information cache (default: XDG cache)")
@@ -469,6 +483,7 @@ def main(argv=None):
     with Server((args.bind, args.port), None, args.log, args.trace) as server:
         refresh = None
         patch_handler = None
+        web_server = None
         activity = {"playing": False}
         if args.library:
             import library
@@ -481,6 +496,12 @@ def main(argv=None):
             games = load_into(volumes)
             server.image = volumes.get(0) or BytesImage(b"")
             summary = {"games": len(games)}
+            if args.web_port:
+                import webui
+                web_server = webui.start_web_server(
+                    args.bind, args.web_port, load_into.get_games, metadata,
+                    lambda: load_into(volumes), activity=activity, log=server.log)
+                summary["web_port"] = web_server.server_address[1]
         else:
             server.image = FileImage(args.image) if args.image else PatternImage(args.pattern)
             volumes = single_volume(server.image)
@@ -498,6 +519,10 @@ def main(argv=None):
             server.serve_forever()
         except KeyboardInterrupt:
             return 0
+        finally:
+            if web_server is not None:
+                web_server.shutdown()
+                web_server.server_close()
     return 0
 
 

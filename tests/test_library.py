@@ -150,6 +150,57 @@ class LibraryTest(unittest.TestCase):
     def test_text_never_splits_utf8(self):
         self.assertEqual(library.text("峠R", 4), "峠".encode())
 
+    def test_overrides_keyed_by_filename_separate_shared_title_ids(self):
+        import json
+        with tempfile.TemporaryDirectory() as cache:
+            cache_path = Path(cache)
+            (cache_path / "TC-006").mkdir()
+            (cache_path / "TC-006" / "xdb.json").write_text('{"name": "Dead or Alive 1 Ultimate"}')
+            (cache_path / "igdb-ids").mkdir()
+            (cache_path / "igdb-ids" / "9999.json").write_text(json.dumps([{
+                "id": 9999,
+                "name": "Dead or Alive 2 Ultimate",
+                "summary": "Enhanced remake of DOA2.",
+                "genres": [{"name": "Fighting"}],
+                "involved_companies": [{"company": {"name": "Team Ninja"}, "developer": True},
+                                       {"company": {"name": "Tecmo"}, "publisher": True}],
+                "release_dates": [{"platform": 11, "region": 2, "date": 1098748800}],
+            }]))
+            meta = library.Metadata(cache_path, offline=True)
+            meta.save_override("DOA2.iso", {"igdb_id": 9999, "region": "North America"})
+
+            info1, _ = meta.lookup(0x54430006, "DOA Ultimate", 1, filename="DOA1.iso")
+            info2, _ = meta.lookup(0x54430006, "DOA Ultimate", 1, filename="DOA2.iso")
+            self.assertEqual(info1.title, "Dead or Alive 1 Ultimate")
+            self.assertNotIn("override", info1.sources)
+            self.assertEqual(info2.title, "Dead or Alive 2 Ultimate")
+            self.assertEqual(info2.developer, "Team Ninja")
+            self.assertEqual(info2.publisher, "Tecmo")
+            self.assertEqual(info2.genre, "Fighting")
+            self.assertEqual(info2.summary, "Enhanced remake of DOA2.")
+            self.assertIn("override", info2.sources)
+            self.assertNotEqual(
+                meta.cover_cache_path(0x54430006, "DOA1.iso", meta.override_for("TC-006", "DOA1.iso")),
+                meta.cover_cache_path(0x54430006, "DOA2.iso", meta.override_for("TC-006", "DOA2.iso")),
+            )
+
+    def test_scan_reuses_probe_and_reloads_only_overridden_game(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            games_dir = root / "games"
+            games_dir.mkdir()
+            (games_dir / "a.iso").write_bytes(fake_xiso(0x4D530004, "Halo", 1))
+            (games_dir / "b.iso").write_bytes(fake_xiso(0x53450036, "OutRun2", 2))
+            meta = library.Metadata(root / "cache", offline=True)
+            previous = {}
+            first = library.scan([games_dir], meta, log=lambda *_: None, previous=previous)
+            self.assertEqual([g.info.title for g in first], ["Halo", "OutRun2"])
+            meta.save_override("a.iso", {"title": "Halo: Combat Evolved"})
+            second = library.scan([games_dir], meta, log=lambda *_: None, previous=previous)
+            self.assertEqual([g.info.title for g in second], ["Halo: Combat Evolved", "OutRun2"])
+            self.assertIs(second[1], first[1])
+            self.assertIsNot(second[0], first[0])
+
 
 if __name__ == "__main__":
     unittest.main()

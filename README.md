@@ -53,6 +53,8 @@ python3 host/nlserve.py --library ~/xbox-games --igdb-credentials ~/.config/xnd/
 
 The server reads each image's `default.xbe` certificate for its title ID, turns that into a serial such as `AT-001`, and looks the game up in [xemu's xdb](https://github.com/xemu-project/xdb) (name, region, cover), [GameDB-XBOX](https://github.com/niemasd/GameDB-XBOX) (release date) and, with credentials, [IGDB](https://api-docs.igdb.com/) (genres, developer, publisher, summary, box art). Downloads are cached under `~/.cache/xnd/metadata`; `--offline` uses only the cache. The IGDB credentials file holds a Twitch client ID and secret on separate lines and must stay out of the repository. Covers are scaled with `ffmpeg` when it is installed.
 
+To manually search IGDB, fix mismatched titles or multi-disc games sharing a Title ID, edit metadata fields, upload custom covers, or trigger a live rescan, enable the built-in web UI with `--web-port 37180` (enabled by default in `compose.yaml` via `WEB_PORT=37180`). Overrides are saved per filename in `<metadata-cache>/overrides.json` and take effect immediately when no game is actively running.
+
 To put the picker on the dashboard, copy `build/netlaunch/default.xbe`, the two DejaVu fonts and a `netlaunch.txt` to `E:\Applications\XND` (`host/xbox_deploy.py --root /E/Applications/XND`). The Rocky5 dashboard lists it under Applications.
 
 `netlaunch.txt` takes `ip=`, `netmask=`, `server=`, `port=` and `read_timeout=` (seconds a game read keeps retrying while the server is unreachable before failing like an unreadable disc; default 60, 0 retries forever).

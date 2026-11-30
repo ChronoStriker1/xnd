@@ -1,6 +1,7 @@
 """Index a folder of Xbox disc images and attach game information to each one."""
 
 from dataclasses import dataclass, field
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -30,6 +31,14 @@ REGION_ALIASES = {"usa": "North America", "ntsc-u": "North America", "north amer
 IGDB_REGIONS = {"Europe": 1, "North America": 2, "Japan": 5}
 IGDB_WORLDWIDE = 8
 IGDB_LOCALIZATION_REGIONS = {"Japan": 3, "Europe": 4}
+OVERRIDE_TEXT_FIELDS = ("title", "region", "release_date", "developer", "publisher", "genre", "summary")
+MAX_CUSTOM_COVER_BYTES = 5 * 1024 * 1024
+IGDB_FIELDS = (
+    "fields name,summary,first_release_date,genres.name,cover.image_id,"
+    "release_dates.date,release_dates.platform,release_dates.region,release_dates.release_region,"
+    "game_localizations.region,game_localizations.cover.image_id,"
+    "involved_companies.company.name,involved_companies.developer,involved_companies.publisher;"
+)
 
 
 @dataclass
@@ -240,8 +249,8 @@ class Metadata:
         letters, _, number = serial.partition("-")
         return f"{letters}/{number}"
 
-    def igdb_token(self):
-        if self._igdb_token is None:
+    def igdb_token(self, force_refresh=False):
+        if self._igdb_token is None or force_refresh:
             client_id, secret = self.igdb_credentials
             query = urllib.parse.urlencode(
                 {"client_id": client_id, "client_secret": secret, "grant_type": "client_credentials"})
@@ -251,29 +260,188 @@ class Metadata:
                 self._igdb_token = json.load(response)["access_token"]
         return self._igdb_token
 
-    def igdb(self, serial, name):
-        target = self.cache / serial / "igdb-v4.json"
-        if not target.exists() and (not self.igdb_credentials or self.offline):
+    def igdb_query(self, query):
+        """Run an APICALYPSE query against IGDB /v4/games, refreshing the token once on 401."""
+        if not self.igdb_credentials or self.offline:
+            return []
+        for attempt in range(2):
+            token = self.igdb_token(force_refresh=(attempt > 0))
+            headers = {
+                "User-Agent": USER_AGENT,
+                "Client-ID": self.igdb_credentials[0],
+                "Authorization": f"Bearer {token}",
+            }
+            request = urllib.request.Request(IGDB_GAMES_URL, data=query.encode("utf-8"), headers=headers)
+            try:
+                with urllib.request.urlopen(request, timeout=20) as response:
+                    return json.load(response)
+            except urllib.error.HTTPError as err:
+                if err.code == 401 and attempt == 0:
+                    continue
+                raise
+        return []
+
+    def igdb_search(self, term, limit=15, all_platforms=False):
+        """Search IGDB for candidate games and return simplified dicts for manual matching."""
+        cleaned = term.replace("\\", "").replace('"', "").strip()
+        if not cleaned:
+            return []
+        limit = max(1, min(int(limit), 25))
+        where = "" if all_platforms else f"where platforms = ({IGDB_XBOX_PLATFORM}); "
+        query = f'search "{cleaned}"; {where}limit {limit}; {IGDB_FIELDS}'
+        results = self.igdb_query(query)
+        candidates = []
+        for item in results:
+            companies = item.get("involved_companies", [])
+            date = igdb_release_date(item, "")
+            if not date and item.get("first_release_date"):
+                date = time.strftime("%Y-%m-%d", time.gmtime(item["first_release_date"]))
+            image_id = item.get("cover", {}).get("image_id", "")
+            candidates.append({
+                "id": item.get("id"),
+                "name": item.get("name", ""),
+                "release_date": date,
+                "developer": ", ".join(c["company"]["name"] for c in companies if c.get("developer")),
+                "publisher": ", ".join(c["company"]["name"] for c in companies if c.get("publisher")),
+                "genre": ", ".join(g["name"] for g in item.get("genres", [])),
+                "summary": item.get("summary", ""),
+                "cover_image_id": image_id,
+                "cover_url": f"https://images.igdb.com/igdb/image/upload/t_cover_small/{image_id}.jpg" if image_id else "",
+            })
+        return candidates
+
+    def igdb_by_id(self, igdb_id):
+        igdb_id = int(igdb_id)
+        if igdb_id <= 0:
             return None
-        escaped = name.replace("\\", "").replace('"', "")
-        query = (f'search "{escaped}"; where platforms = ({IGDB_XBOX_PLATFORM}); limit 1; '
-                 "fields name,summary,first_release_date,genres.name,cover.image_id,"
-                 "release_dates.date,release_dates.platform,release_dates.region,release_dates.release_region,"
-                 "game_localizations.region,game_localizations.cover.image_id,"
-                 "involved_companies.company.name,involved_companies.developer,involved_companies.publisher;")
+        target = self.cache / "igdb-ids" / f"{igdb_id}.json"
+        if target.exists():
+            results = json.loads(target.read_text())
+            return results[0] if results else None
+        if not self.igdb_credentials or self.offline:
+            return None
+        query = f"where id = {igdb_id}; limit 1; {IGDB_FIELDS}"
         try:
-            headers = {} if target.exists() else {
-                "Client-ID": self.igdb_credentials[0], "Authorization": f"Bearer {self.igdb_token()}"}
+            results = self.igdb_query(query)
         except (OSError, ValueError, KeyError):
             return None
-        body = self.fetch(IGDB_GAMES_URL, target, data=query.encode(), headers=headers)
-        results = json.loads(body) if body else []
+        if results:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(results))
+            return results[0]
+        return None
+
+    def igdb(self, serial, name):
+        target = self.cache / serial / "igdb-v4.json"
+        if target.exists():
+            results = json.loads(target.read_text())
+            return results[0] if results else None
+        if not self.igdb_credentials or self.offline:
+            return None
+        escaped = name.replace("\\", "").replace('"', "")
+        query = f'search "{escaped}"; where platforms = ({IGDB_XBOX_PLATFORM}); limit 1; {IGDB_FIELDS}'
+        try:
+            results = self.igdb_query(query)
+        except (OSError, ValueError, KeyError):
+            return None
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(results))
         return results[0] if results else None
 
-    def lookup(self, title_id, xbe_title, xbe_regions):
+    @property
+    def overrides_path(self):
+        return self.cache / "overrides.json"
+
+    def load_overrides(self):
+        path = self.overrides_path
+        if not path.is_file():
+            return {}
+        try:
+            data = json.loads(path.read_text())
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _write_overrides(self, data):
+        path = self.overrides_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_name(path.name + ".part")
+        partial.write_text(json.dumps(data, indent=2, sort_keys=True))
+        partial.replace(path)
+
+    def override_for(self, serial, filename=None):
+        overrides = self.load_overrides()
+        merged = {}
+        if serial and isinstance(overrides.get(serial), dict):
+            merged.update(overrides[serial])
+        if filename and isinstance(overrides.get(filename), dict):
+            merged.update(overrides[filename])
+        return merged
+
+    def save_override(self, key, entry):
+        if not key or not isinstance(key, str):
+            raise ValueError("override key must be a non-empty string")
+        cleaned = {}
+        if "igdb_id" in entry and entry["igdb_id"] not in (None, "", 0):
+            igdb_id = int(entry["igdb_id"])
+            if igdb_id <= 0:
+                raise ValueError("igdb_id must be a positive integer")
+            cleaned["igdb_id"] = igdb_id
+        for field_name in OVERRIDE_TEXT_FIELDS:
+            val = entry.get(field_name)
+            if isinstance(val, str) and val.strip():
+                cleaned[field_name] = val.strip()
+        if isinstance(entry.get("cover_file"), str) and entry["cover_file"].strip():
+            cleaned["cover_file"] = Path(entry["cover_file"]).name
+        overrides = self.load_overrides()
+        if cleaned:
+            overrides[key] = cleaned
+        else:
+            overrides.pop(key, None)
+        self._write_overrides(overrides)
+        return cleaned
+
+    def delete_override(self, key):
+        overrides = self.load_overrides()
+        old = overrides.pop(key, None)
+        self._write_overrides(overrides)
+        if isinstance(old, dict) and old.get("cover_file"):
+            still_used = any(
+                isinstance(v, dict) and v.get("cover_file") == old["cover_file"]
+                for v in overrides.values()
+            )
+            if not still_used:
+                cover_path = self.cache / "custom-covers" / Path(old["cover_file"]).name
+                try:
+                    cover_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return old is not None
+
+    def save_custom_cover(self, key, image_bytes):
+        if not image_bytes or len(image_bytes) > MAX_CUSTOM_COVER_BYTES:
+            raise ValueError(f"cover image must be 1..{MAX_CUSTOM_COVER_BYTES} bytes")
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+        content_tag = hashlib.sha256(image_bytes).hexdigest()[:8]
+        name = f"{digest}-{content_tag}.img"
+        folder = self.cache / "custom-covers"
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / name
+        target.write_bytes(image_bytes)
+        return name
+
+    def cover_cache_path(self, title_id, filename=None, override=None):
+        if override:
+            sig = json.dumps({"f": filename or "", "o": override}, sort_keys=True)
+            tag = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:16]
+            return self.cache / "covers" / f"ov-{tag}.bgra"
+        return self.cache / "covers" / f"{title_id:08X}.bgra"
+
+    def lookup(self, title_id, xbe_title, xbe_regions, filename=None):
         """Describe the game on this disc: identity and region come from its XBE, details from the databases."""
         serial = serial_for(title_id)
         folder = self.cache / serial
+        override = self.override_for(serial, filename)
         info = GameInfo(title=xbe_title, region=disc_region(xbe_regions))
         cover = None
 
@@ -298,8 +466,11 @@ class Metadata:
             info.title = info.title or record.get("title", "")
             info.sources.append("gamedb")
 
-        igdb = self.igdb(serial, info.title)
+        pinned_igdb_id = override.get("igdb_id")
+        igdb = self.igdb_by_id(pinned_igdb_id) if pinned_igdb_id else self.igdb(serial, info.title)
         if igdb:
+            if pinned_igdb_id and igdb.get("name"):
+                info.title = igdb["name"]
             info.summary = igdb.get("summary", "")
             info.genre = ", ".join(g["name"] for g in igdb.get("genres", []))
             companies = igdb.get("involved_companies", [])
@@ -308,13 +479,25 @@ class Metadata:
             regional = igdb_release_date(igdb, info.region)
             if regional:
                 info.release_date = regional
-            elif not info.release_date and igdb.get("first_release_date"):
+            elif igdb.get("first_release_date") and (pinned_igdb_id or not info.release_date):
                 info.release_date = time.strftime("%Y-%m-%d", time.gmtime(igdb["first_release_date"]))
             image_id = igdb_cover(igdb, info.region)
             if image_id:
+                cover_dir = (self.cache / "igdb-ids") if pinned_igdb_id else folder
                 cover = self.fetch(f"https://images.igdb.com/igdb/image/upload/t_cover_big/{image_id}.jpg",
-                                   folder / f"igdb-cover-{image_id}.jpg") or cover
+                                   cover_dir / f"igdb-cover-{image_id}.jpg") or cover
             info.sources.append("igdb")
+
+        if override:
+            for field_name in OVERRIDE_TEXT_FIELDS:
+                if field_name in override and isinstance(override[field_name], str) and override[field_name].strip():
+                    setattr(info, field_name, override[field_name].strip())
+            cover_file = override.get("cover_file")
+            if isinstance(cover_file, str) and cover_file:
+                custom_path = self.cache / "custom-covers" / Path(cover_file).name
+                if custom_path.is_file():
+                    cover = custom_path.read_bytes()
+            info.sources.append("override")
 
         return info, cover
 
@@ -386,27 +569,42 @@ def image_files(folders):
 def scan(folders, metadata, log=print, previous=None):
     games = []
     cache = previous if previous is not None else {}
+    has_overrides = hasattr(metadata, "override_for")
     for path in image_files(folders):
         try:
             st = path.stat()
             key = (str(path), st.st_mtime_ns, st.st_size)
         except OSError:
             key = None
-        if key is not None and key in cache:
-            games.append(cache[key])
-            continue
-        try:
-            probed = probe_image(path)
-        except (OSError, ValueError, struct.error, UnicodeDecodeError) as error:
-            log({"event": "image-skipped", "file": path.name, "error": str(error)})
-            continue
-        if probed is None:
-            log({"event": "image-skipped", "file": path.name, "error": "no XDVDFS game partition"})
-            continue
-        disc, title_id, xbe_title, regions = probed
-        info, cover = metadata.lookup(title_id, xbe_title, regions)
-        bgra_cache = (metadata.cache / "covers" / f"{title_id:08X}.bgra") if getattr(metadata, "cache", None) else None
+        cached = cache.get(key) if key is not None else None
+        if cached is not None:
+            override = metadata.override_for(cached.serial, path.name) if has_overrides else {}
+            tag = json.dumps(override, sort_keys=True)
+            if getattr(cached, "_override_tag", "") == tag:
+                games.append(cached)
+                continue
+            disc, title_id, xbe_title, regions = cached.disc, cached.title_id, cached.xbe_title, cached.xbe_regions
+        else:
+            try:
+                probed = probe_image(path)
+            except (OSError, ValueError, struct.error, UnicodeDecodeError) as error:
+                log({"event": "image-skipped", "file": path.name, "error": str(error)})
+                continue
+            if probed is None:
+                log({"event": "image-skipped", "file": path.name, "error": "no XDVDFS game partition"})
+                continue
+            disc, title_id, xbe_title, regions = probed
+            override = metadata.override_for(serial_for(title_id), path.name) if has_overrides else {}
+            tag = json.dumps(override, sort_keys=True)
+        info, cover = metadata.lookup(title_id, xbe_title, regions, filename=path.name)
+        if hasattr(metadata, "cover_cache_path"):
+            bgra_cache = metadata.cover_cache_path(title_id, path.name, override)
+        elif getattr(metadata, "cache", None):
+            bgra_cache = metadata.cache / "covers" / f"{title_id:08X}.bgra"
+        else:
+            bgra_cache = None
         game = Game(path, disc, title_id, xbe_title, regions, info, cover_pixels(cover, bgra_cache))
+        game._override_tag = tag
         if key is not None:
             cache[key] = game
         games.append(game)

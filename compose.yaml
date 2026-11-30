@@ -29,3 +29,5 @@ services:
       - --trace
       - --port
       - "${NLSERVE_PORT:-37100}"
+      - --web-port
+      - "${WEB_PORT:-37180}"
