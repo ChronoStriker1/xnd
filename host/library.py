@@ -8,6 +8,7 @@ import shutil
 import struct
 import subprocess
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -48,18 +49,44 @@ class PartitionFile:
 
     kind = 1
     crc32 = 0
+    READAHEAD = 512 * 1024
 
     def __init__(self, path, offset):
         self.path = path
         self.offset = offset
         self.size = path.stat().st_size - offset
+        self._fd = None
+        self._buf = b""
+        self._buf_off = 0
+
+    def _get_fd(self):
+        if self._fd is None:
+            self._fd = os.open(self.path, os.O_RDONLY)
+        return self._fd
+
+    def close(self):
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+        self._buf = b""
+
+    def __del__(self):
+        self.close()
 
     def read(self, offset, length):
-        with self.path.open("rb") as handle:
-            data = os.pread(handle.fileno(), length, self.offset + offset)
-        if len(data) != length:
+        if self._buf_off <= offset and offset + length <= self._buf_off + len(self._buf):
+            start = offset - self._buf_off
+            return self._buf[start:start + length]
+        want = min(max(length, self.READAHEAD), self.size - offset)
+        data = os.pread(self._get_fd(), want, self.offset + offset)
+        if len(data) < length:
             raise OSError(f"short read: {len(data)} of {length} bytes")
-        return data
+        self._buf = data
+        self._buf_off = offset
+        return data[:length]
 
 
 class ArchiveDisc:
@@ -179,15 +206,23 @@ class Metadata:
         self._gamedb = None
         self._igdb_token = None
 
-    def fetch(self, url, target, data=None, headers=None):
+    def fetch(self, url, target, data=None, headers=None, cache_miss=False):
         if target.exists():
             return target.read_bytes()
+        miss_marker = target.with_name(target.name + ".missing") if cache_miss else None
+        if miss_marker is not None and miss_marker.exists():
+            return None
         if self.offline:
             return None
         request = urllib.request.Request(url, data=data, headers={"User-Agent": USER_AGENT, **(headers or {})})
         try:
             with urllib.request.urlopen(request, timeout=20) as response:
                 body = response.read()
+        except urllib.error.HTTPError as err:
+            if miss_marker is not None and err.code == 404:
+                miss_marker.parent.mkdir(parents=True, exist_ok=True)
+                miss_marker.write_bytes(b"")
+            return None
         except (OSError, ValueError):
             return None
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -241,7 +276,7 @@ class Metadata:
         info = GameInfo(title=xbe_title, region=disc_region(xbe_regions))
         cover = None
 
-        xdb_body = self.fetch(f"{XDB_RAW}/{self.xdb_path(serial)}/info.json", folder / "xdb.json")
+        xdb_body = self.fetch(f"{XDB_RAW}/{self.xdb_path(serial)}/info.json", folder / "xdb.json", cache_miss=True)
         if xdb_body:
             xdb = json.loads(xdb_body)
             info.title = xdb.get("name") or info.title
@@ -249,7 +284,8 @@ class Metadata:
             if not info.region and len(regions) == 1:
                 info.region = regions.pop()
             info.sources.append("xdb")
-            cover = self.fetch(f"{XDB_RAW}/{self.xdb_path(serial)}/cover_front_thumbnail.jpg", folder / "xdb-cover.jpg")
+            cover = self.fetch(f"{XDB_RAW}/{self.xdb_path(serial)}/cover_front_thumbnail.jpg",
+                               folder / "xdb-cover.jpg", cache_miss=True)
 
         record = self.gamedb().get(serial)
         if record:
@@ -346,9 +382,18 @@ def image_files(folders):
     return sorted(found, key=lambda p: p.name.lower())
 
 
-def scan(folders, metadata, log=print):
+def scan(folders, metadata, log=print, previous=None):
     games = []
+    cache = previous if previous is not None else {}
     for path in image_files(folders):
+        try:
+            st = path.stat()
+            key = (str(path), st.st_mtime_ns, st.st_size)
+        except OSError:
+            key = None
+        if key is not None and key in cache:
+            games.append(cache[key])
+            continue
         try:
             probed = probe_image(path)
         except (OSError, ValueError, struct.error, UnicodeDecodeError) as error:
@@ -361,6 +406,8 @@ def scan(folders, metadata, log=print):
         info, cover = metadata.lookup(title_id, xbe_title, regions)
         bgra_cache = (metadata.cache / "covers" / f"{title_id:08X}.bgra") if getattr(metadata, "cache", None) else None
         game = Game(path, disc, title_id, xbe_title, regions, info, cover_pixels(cover, bgra_cache))
+        if key is not None:
+            cache[key] = game
         games.append(game)
         log({"event": "image-indexed", "file": path.name, "serial": game.serial, "title": info.title,
              "sources": info.sources, "cover": bool(game.cover)})

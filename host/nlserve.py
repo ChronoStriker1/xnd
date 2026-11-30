@@ -219,7 +219,7 @@ def udp_replies(volumes, data, patch_handler=None):
             for at in range(0, length, UDP_CHUNK)]
 
 
-def serve_udp(sock, volumes, log, trace, refresh=None, patch_handler=None):
+def serve_udp(sock, volumes, log, trace, refresh=None, patch_handler=None, activity=None):
     while True:
         data, peer = sock.recvfrom(2048)
         if len(data) > UDP_REQUEST.size and data[:4] == UDP_MAGIC and UDP_REQUEST.unpack_from(data)[1] == OP_LOG:
@@ -227,9 +227,14 @@ def serve_udp(sock, volumes, log, trace, refresh=None, patch_handler=None):
             log({"event": "xbox-trace", "peer": peer[0],
                  "text": data[UDP_REQUEST.size:].decode("utf-8", "replace"), "value": f"{value:08x}"})
             continue
-        if refresh and len(data) == UDP_REQUEST.size and data[:4] == UDP_MAGIC:
+        if len(data) == UDP_REQUEST.size and data[:4] == UDP_MAGIC:
             _, op, _, _, _, volume = UDP_REQUEST.unpack(data)
-            if op == OP_INFO and volume == CATALOG_VOLUME:
+            if activity is not None:
+                if op == OP_INFO and volume == CATALOG_VOLUME:
+                    activity["playing"] = False
+                elif volume < CHEATS_VOLUME and op in (OP_READ, OP_SET_PATCH):
+                    activity["playing"] = True
+            if refresh and op == OP_INFO and volume == CATALOG_VOLUME:
                 refresh(volumes)
         replies = udp_replies(volumes, data, patch_handler)
         if replies is None:
@@ -299,7 +304,7 @@ def library_signature(folders, image_files_fn, cheat_folders=()):
     return sig
 
 
-def make_library_controllers(folders, metadata, log, cheat_folders=(), min_refresh_interval=0.0):
+def make_library_controllers(folders, metadata, log, cheat_folders=(), min_refresh_interval=0.0, activity=None):
     import cheats
     import library
 
@@ -308,12 +313,16 @@ def make_library_controllers(folders, metadata, log, cheat_folders=(), min_refre
         "base_discs": {},
         "game_cheats": {},
         "patch_cache": {},
+        "game_cache": {},
         "last_check": 0.0,
     }
 
     def load_into(volumes):
-        games = library.scan(folders, metadata, log)
+        games = library.scan(folders, metadata, log, previous=state["game_cache"])
         by_title = cheats.scan_cheats(cheat_folders, log) if cheat_folders else {}
+        if activity is not None and activity.get("playing"):
+            log({"event": "library-reload-deferred", "reason": "game-active"})
+            return None
         new_vols = library_volumes(games, library.catalog(games), by_title)
         stale = [k for k in list(volumes.keys()) if k not in new_vols]
         volumes.update(new_vols)
@@ -327,6 +336,8 @@ def make_library_controllers(folders, metadata, log, cheat_folders=(), min_refre
         return games
 
     def refresh(volumes):
+        if activity is not None and activity.get("playing"):
+            return False
         now = time.monotonic()
         if min_refresh_interval and now - state["last_check"] < min_refresh_interval:
             return False
@@ -335,6 +346,8 @@ def make_library_controllers(folders, metadata, log, cheat_folders=(), min_refre
         if sig == state["sig"]:
             return False
         games = load_into(volumes)
+        if games is None:
+            return False
         log({"event": "library-reloaded", "games": len(games)})
         return True
 
@@ -425,12 +438,13 @@ def main(argv=None):
     with Server((args.bind, args.port), None, args.log, args.trace) as server:
         refresh = None
         patch_handler = None
+        activity = {"playing": False}
         if args.library:
             import library
             metadata = library.Metadata(args.metadata_cache or library.default_cache_dir(),
                                         igdb_credentials(args.igdb_credentials), args.offline)
             load_into, sync_refresh, patch_handler = make_library_controllers(
-                args.library, metadata, server.log, args.cheats, min_refresh_interval=10.0)
+                args.library, metadata, server.log, args.cheats, min_refresh_interval=10.0, activity=activity)
             refresh = make_async_refresher(sync_refresh, server.log)
             volumes = {}
             games = load_into(volumes)
@@ -445,7 +459,7 @@ def main(argv=None):
         udp.bind((args.bind, args.port))
         threading.Thread(
             target=serve_udp,
-            args=(udp, volumes, server.log, args.trace, refresh, patch_handler),
+            args=(udp, volumes, server.log, args.trace, refresh, patch_handler, activity),
             daemon=True,
         ).start()
         server.log({"event": "listening", "port": server.server_address[1], **summary})
