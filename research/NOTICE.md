@@ -1,6 +1,6 @@
 # Research source copies
 
-The files in `sources/` are research copies fetched from public upstream projects on 2026-10-29. They are not original Xbox Netloader code.
+The files in `sources/` are research copies fetched from public upstream projects on 2026-10-29. They are not original XND (Xbox Network Disc) code.
 
 `source-manifest.json` records the source URLs, available modification dates, local paths, and SHA-256 hashes. Entries with a matching `pin` record were also compared against a commit-specific fetch. Other URLs can refer to moving branches.
 

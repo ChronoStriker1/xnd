@@ -1,4 +1,4 @@
-XBE_TITLE = Netloader
+XBE_TITLE = XND
 SRCS = $(CURDIR)/main.c $(CURDIR)/menu.c
 NXDK_DIR ?= $(HOME)/Projects/nxdk
 NXDK_SDL = y

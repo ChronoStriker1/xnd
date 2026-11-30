@@ -1,4 +1,4 @@
-"""Print a file from under /E/Netloader on the Xbox over FTP."""
+"""Print a file from under /E/XND on the Xbox over FTP."""
 
 import ftplib
 import os
@@ -10,7 +10,7 @@ def main(argv):
     ftp = ftplib.FTP()
     ftp.connect(host, 21, timeout=30)
     ftp.login(os.environ["XBOX_FTP_USER"], os.environ["XBOX_FTP_PASSWORD"])
-    ftp.retrbinary(f"RETR /E/Netloader/{relative}", sys.stdout.buffer.write)
+    ftp.retrbinary(f"RETR /E/XND/{relative}", sys.stdout.buffer.write)
     ftp.quit()
 
 

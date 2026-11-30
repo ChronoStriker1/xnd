@@ -1,4 +1,4 @@
-"""Copy files to the Xbox over FTP under /E/Netloader (or --root), read them back, and optionally launch an XBE.
+"""Copy files to the Xbox over FTP under /E/XND (or --root), read them back, and optionally launch an XBE.
 
 Credentials come from XBOX_FTP_USER and XBOX_FTP_PASSWORD.
 """
@@ -10,7 +10,7 @@ import os
 from pathlib import PurePosixPath, Path
 import sys
 
-ROOT = PurePosixPath("/E/Netloader")
+ROOT = PurePosixPath("/E/XND")
 CHUNK = 1 << 20
 
 
@@ -66,8 +66,18 @@ def windows_path(final):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", required=True)
-    parser.add_argument("--root", type=PurePosixPath, default=ROOT, choices=[ROOT, PurePosixPath("/E/Applications/Netloader")],
-                        help="destination folder on the console")
+    parser.add_argument(
+        "--root",
+        type=PurePosixPath,
+        default=ROOT,
+        choices=[
+            ROOT,
+            PurePosixPath("/E/Applications/XND"),
+            PurePosixPath("/E/Netloader"),
+            PurePosixPath("/E/Applications/Netloader"),
+        ],
+        help="destination folder on the console",
+    )
     parser.add_argument("--launch", metavar="RELATIVE_XBE", help="after uploading, launch this XBE with SITE EXEC")
     parser.add_argument("files", nargs="*", metavar="LOCAL=RELATIVE",
                         help="copy LOCAL to ROOT/RELATIVE")

@@ -1,6 +1,6 @@
 # 2026-11-29: dashboard entry, server outages, and OutRun 2
 
-Same console and softmod as `2026-11-29-network-games.md`. Server: the `xbox-netloader` Docker stack on TOWER serving seven images.
+Same console and softmod as `2026-11-29-network-games.md`. Server: the Docker stack on a Linux host serving seven images.
 
 ## Dashboard entry
 
@@ -10,7 +10,7 @@ The Rocky5 dashboard lists every folder in `E:\Applications`. Installing the lau
 
 | Test | Result |
 |---|---|
-| Checksum of 128 MiB of Drihoo through the device while the container was stopped for 15 s | Resent until the server returned, finished, CRC-32 `99bfdb0f` matched TOWER |
+| Checksum of 128 MiB of Drihoo through the device while the container was stopped for 15 s | Resent until the server returned, finished, CRC-32 `99bfdb0f` matched the server |
 | Same with `read_timeout=10` and a 25 s outage | Read failed after 10 s with `STATUS_IO_DEVICE_ERROR`, as a dirty disc would |
 | Thousand Land intro video while the container was stopped for 15 s | Video paused and resumed; 146 reads in the 9 s after restart |
 
@@ -38,4 +38,4 @@ Observed results on the same stock 64 MiB v1.6 console (all seven `.zar` images 
 
 ## ZArchive images
 
-All seven T-En images were converted on TOWER with `host/zar_convert.py` (2 min 33 s in total, 9 to 55 percent smaller) and every file in each archive was compared with the ISO through the virtual disc: all identical. From `.zar`, Touge R reached a race, OutRun 2 reached Palm Beach gameplay, Metal Wolf Chaos reached Mission 1 gameplay, and Drihoo, Kikou Heidan J-Phoenix +, Thousand Land, and The Wild Rings reached their title screens or intro videos. The `.iso` and `.zip` files of the first five were deleted; OutRun 2 and Metal Wolf Chaos originals remain until Jeff decides to remove them. The Wild Rings' bundled save data was kept in an `extras` folder and the translation readmes remain in the collection's Docs zip.
+All seven T-En images were converted on the Linux server with `host/zar_convert.py` (2 min 33 s in total, 9 to 55 percent smaller) and every file in each archive was compared with the ISO through the virtual disc: all identical. From `.zar`, Touge R reached a race, OutRun 2 reached Palm Beach gameplay, Metal Wolf Chaos reached Mission 1 gameplay, and Drihoo, Kikou Heidan J-Phoenix +, Thousand Land, and The Wild Rings reached their title screens or intro videos. The `.iso` and `.zip` files of the first five were deleted; OutRun 2 and Metal Wolf Chaos originals remain kept as backups. The Wild Rings' bundled save data was kept in an `extras` folder and the translation readmes remain in the collection's Docs zip.

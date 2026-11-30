@@ -460,7 +460,7 @@ static bool attach_netdisk(void)
 int main(void)
 {
     XVideoSetMode(640, 480, 32, REFRESH_DEFAULT);
-    say("Netloader netlaunch, tick %u\n", KeTickCount);
+    say("XND netlaunch, tick %u\n", KeTickCount);
 
     const launch_data_t *incoming = NULL;
     if (LaunchDataPage && LaunchDataPage->Header.dwLaunchDataType == LDT_TITLE) {

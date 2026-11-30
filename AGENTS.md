@@ -1,4 +1,4 @@
-# Xbox Netloader instructions
+# XND (Xbox Network Disc) instructions
 
 ## Target and evidence
 

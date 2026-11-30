@@ -21,7 +21,7 @@ GAMEDB_URL = "https://github.com/niemasd/GameDB-XBOX/releases/latest/download/XB
 IGDB_TOKEN_URL = "https://id.twitch.tv/oauth2/token"
 IGDB_GAMES_URL = "https://api.igdb.com/v4/games"
 IGDB_XBOX_PLATFORM = 11
-USER_AGENT = "xbox-netloader"
+USER_AGENT = "xnd"
 
 REGION_NAMES = {1: "North America", 2: "Japan", 4: "Europe"}
 REGION_ALIASES = {"usa": "North America", "ntsc-u": "North America", "north america": "North America",
@@ -386,4 +386,4 @@ def catalog(games):
 
 
 def default_cache_dir():
-    return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "xbox-netloader" / "metadata"
+    return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "xnd" / "metadata"

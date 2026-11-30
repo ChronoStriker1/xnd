@@ -1,4 +1,4 @@
-XBE_TITLE = Netloader\ probe
+XBE_TITLE = XND\ probe
 SRCS = $(CURDIR)/main.c
 NXDK_DIR ?= $(HOME)/Projects/nxdk
 NXDK_NET = y

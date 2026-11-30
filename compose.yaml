@@ -1,8 +1,8 @@
 services:
   nlserve:
     build: .
-    image: xbox-netloader:local
-    container_name: xbox-netloader
+    image: xnd:local
+    container_name: xnd
     network_mode: host
     restart: unless-stopped
     user: "${PUID:-99}:${PGID:-100}"

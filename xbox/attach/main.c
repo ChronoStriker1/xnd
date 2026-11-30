@@ -57,7 +57,7 @@ static char g_lines[MAX_SLICES][256];
 int main(void)
 {
     XVideoSetMode(640, 480, 32, REFRESH_DEFAULT);
-    debugPrint("Netloader attach\n");
+    debugPrint("XND attach\n");
 
     FILE *config = fopen("D:\\attach.txt", "r");
     if (!config) {

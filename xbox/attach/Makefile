@@ -1,4 +1,4 @@
-XBE_TITLE = Netloader\ attach
+XBE_TITLE = XND\ attach
 SRCS = $(CURDIR)/main.c
 NXDK_DIR ?= $(HOME)/Projects/nxdk
 OUTPUT_DIR = $(CURDIR)/../../build/attach

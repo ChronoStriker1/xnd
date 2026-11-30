@@ -190,7 +190,7 @@ static void render(menu_t *m)
     SDL_FillRect(s, NULL, rgb(s, DARK));
     SDL_Rect band = {0, 0, SCREEN_W, 58};
     SDL_FillRect(s, &band, SDL_MapRGB(s->format, 0x1C, 0x24, 0x2C));
-    draw_text(m, m->bold, "Netloader", LIST_X, 18, ACCENT, 200);
+    draw_text(m, m->bold, "XND", LIST_X, 18, ACCENT, 200);
     char header[96];
     snprintf(header, sizeof header, "%lu games on %s", (unsigned long)m->count, m->server);
     draw_text(m, m->small, header, 200, 24, DIM, 400);
@@ -327,7 +327,7 @@ menu_choice_t run_menu(netdisk_t *module, const char *server, uint32_t *volume, 
         snprintf(error, error_size, "SDL init failed: %s", SDL_GetError());
         return MENU_FAILED;
     }
-    SDL_Window *window = SDL_CreateWindow("Netloader", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, SCREEN_W,
+    SDL_Window *window = SDL_CreateWindow("XND", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, SCREEN_W,
                                           SCREEN_H, SDL_WINDOW_SHOWN);
     m.screen = window ? SDL_GetWindowSurface(window) : NULL;
     m.font = TTF_OpenFont("D:\\DejaVuSans.ttf", 17);
