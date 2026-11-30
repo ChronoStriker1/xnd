@@ -118,6 +118,7 @@ class Game:
     xbe_regions: int
     info: GameInfo
     cover: bytes = b""
+    volume: int = 0
 
     @property
     def size(self):
@@ -430,12 +431,33 @@ def text(value, size):
     return data
 
 
+def assign_volumes(games, store=None):
+    """Give each game the volume number its image path has always had, so catalogs a console already
+    holds keep pointing at the same games when images are added or removed. store is a JSON file."""
+    numbers = {}
+    if store is not None and store.exists():
+        numbers = json.loads(store.read_text())
+    changed = False
+    for game in games:
+        key = str(game.path)
+        if key not in numbers:
+            numbers[key] = max(numbers.values(), default=-1) + 1
+            changed = True
+        game.volume = numbers[key]
+    if changed and store is not None:
+        store.parent.mkdir(parents=True, exist_ok=True)
+        partial = store.with_name(store.name + ".part")
+        partial.write_text(json.dumps(numbers, indent=1, sort_keys=True))
+        partial.replace(store)
+    return games
+
+
 def catalog(games):
     parts = [CATALOG_HEADER.pack(CATALOG_MAGIC, len(games), RECORD.size, COVER_WIDTH, COVER_HEIGHT)]
-    for index, game in enumerate(games):
+    for game in games:
         info = game.info
         parts.append(RECORD.pack(
-            index, game.title_id, game.size, game.xbe_regions, len(game.cover),
+            game.volume, game.title_id, game.size, game.xbe_regions, len(game.cover),
             text(game.serial, 16), text(info.title, 128), text(info.region, 48), text(info.release_date, 16),
             text(info.developer, 64), text(info.publisher, 64), text(info.genre, 64),
             text(game.path.name, 96), text(info.summary, 1024)))

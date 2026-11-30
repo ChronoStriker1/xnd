@@ -71,14 +71,26 @@ class LibraryTest(unittest.TestCase):
     def test_catalog_layout(self):
         info = library.GameInfo(title="Touge R", region="Japan", release_date="2002-01-24")
         disc = types.SimpleNamespace(size=4096)
-        game = library.Game(Path("/x/touge.iso"), disc, 0x41540001, "Touge R (JPN)", 7, info, b"")
+        game = library.Game(Path("/x/touge.iso"), disc, 0x41540001, "Touge R (JPN)", 7, info, b"", volume=5)
         data = library.catalog([game])
         self.assertEqual(data[:16], b"NLC1" + struct.pack("<IIHH", 1, library.RECORD.size, 192, 272))
         record = library.RECORD.unpack_from(data, 16)
-        self.assertEqual(record[:5], (0, 0x41540001, 4096, 7, 0))
+        self.assertEqual(record[:5], (5, 0x41540001, 4096, 7, 0))
         self.assertEqual(record[5].rstrip(b"\0"), b"AT-001")
         self.assertEqual(record[6].rstrip(b"\0"), b"Touge R")
         self.assertEqual(record[12].rstrip(b"\0"), b"touge.iso")
+
+    def test_volume_numbers_survive_added_games_and_restarts(self):
+        game = lambda name: library.Game(Path("/games") / name, None, 0, name, 0, library.GameInfo())
+        numbers = lambda games: {g.path.name: g.volume for g in games}
+        with tempfile.TemporaryDirectory() as folder:
+            store = Path(folder) / "volumes.json"
+            first = library.assign_volumes([game("Ford.iso"), game("Halo.iso")], store)
+            self.assertEqual(numbers(first), {"Ford.iso": 0, "Halo.iso": 1})
+            later = library.assign_volumes([game("Crash.iso"), game("Ford.iso"), game("Halo.iso")], store)
+            self.assertEqual(numbers(later), {"Crash.iso": 2, "Ford.iso": 0, "Halo.iso": 1})
+            restarted = library.assign_volumes([game("Halo.iso"), game("Zoo.iso")], store)
+            self.assertEqual(numbers(restarted), {"Halo.iso": 1, "Zoo.iso": 3})
 
     def test_image_files_recurse_dedupe_and_sort(self):
         with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:

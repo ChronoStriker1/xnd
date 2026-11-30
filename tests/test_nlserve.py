@@ -116,17 +116,43 @@ class UdpTest(unittest.TestCase):
         self.assertEqual(status(nlserve.udp_replies(volumes, self.request(2, 4, 16, 0, volume=5))), 1)
         self.assertIsNone(nlserve.udp_replies(volumes, b"NLU1" + bytes(24)))
 
+    def test_only_newest_queued_read_per_peer_is_served(self):
+        a, b = ("10.0.0.2", 1), ("10.0.0.3", 1)
+        batch = [(self.request(2, 1, 16, 0), a), (self.request(3, 0, 5, 0) + b"trace", a),
+                 (self.request(2, 2, 16, 0), b), (self.request(2, 3, 16, 0), a),
+                 (self.request(1, 4, 0, 0), a), (self.request(2, 5, 16, 0), a)]
+        self.assertEqual(nlserve.superseded_reads(batch), {0, 3})
+
+    def test_serve_udp_skips_superseded_reads(self):
+        server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        server.bind(("127.0.0.1", 0))
+        client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        client.settimeout(5)
+        self.addCleanup(server.close)
+        self.addCleanup(client.close)
+        for request_id in (1, 2, 3):
+            client.sendto(self.request(2, request_id, 16, 0), server.getsockname())
+        volumes = nlserve.single_volume(nlserve.PatternImage(4096))
+        threading.Thread(target=nlserve.serve_udp, args=(server, volumes, lambda r: None, False),
+                         daemon=True).start()
+        reply = client.recv(2048)
+        self.assertEqual(struct.unpack_from("<4sI", reply), (b"NLU2", 3))
+        client.settimeout(0.3)
+        with self.assertRaises(socket.timeout):
+            client.recv(2048)
+
     def test_library_volumes(self):
         with tempfile.NamedTemporaryFile() as handle:
             handle.write(b"x" * 100 + b"game partition")
             handle.flush()
             game = types.SimpleNamespace(disc=nlserve.FileImage(Path(handle.name), 100, 14, checksum=False),
-                                         cover=b"\1\2")
+                                         cover=b"\1\2", volume=9)
             volumes = nlserve.library_volumes([game], b"catalog")
             read = lambda volume, length: nlserve.udp_replies(volumes, self.request(2, 1, length, 0, volume))[0][20:]
-            self.assertEqual(read(0, 14), b"game partition")
+            self.assertEqual(read(9, 14), b"game partition")
             self.assertEqual(read(nlserve.CATALOG_VOLUME, 7), b"catalog")
-            self.assertEqual(read(nlserve.COVER_VOLUME, 2), b"\1\2")
+            self.assertEqual(read(nlserve.COVER_VOLUME | 9, 2), b"\1\2")
+            self.assertNotIn(0, volumes)
 
     def test_library_refresher_rescans_on_change(self):
         import library

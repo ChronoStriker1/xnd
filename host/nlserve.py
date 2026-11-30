@@ -101,12 +101,12 @@ def single_volume(image):
 def library_volumes(games, catalog_bytes, cheats_by_title=None):
     import cheats
     volumes = {CATALOG_VOLUME: BytesImage(catalog_bytes)}
-    for index, game in enumerate(games):
-        volumes[index] = game.disc
+    for game in games:
+        volumes[game.volume] = game.disc
         if game.cover:
-            volumes[COVER_VOLUME | index] = BytesImage(game.cover)
+            volumes[COVER_VOLUME | game.volume] = BytesImage(game.cover)
         entries = (cheats_by_title or {}).get(getattr(game, "title_id", 0), ())
-        volumes[CHEATS_VOLUME | index] = BytesImage(cheats.serialize_cheats(entries))
+        volumes[CHEATS_VOLUME | game.volume] = BytesImage(cheats.serialize_cheats(entries))
     return volumes
 
 
@@ -219,37 +219,66 @@ def udp_replies(volumes, data, patch_handler=None):
             for at in range(0, length, UDP_CHUNK)]
 
 
+def is_read(data):
+    return len(data) == UDP_REQUEST.size and data[:4] == UDP_MAGIC and UDP_REQUEST.unpack(data)[1] == OP_READ
+
+
+def superseded_reads(batch):
+    """Indexes of reads in a batch of (data, peer) that a later read from the same peer replaces.
+
+    A console has one read outstanding and resends it with a new id, so only its newest queued read
+    can still be answered usefully."""
+    newest = {peer: i for i, (data, peer) in enumerate(batch) if is_read(data)}
+    return {i for i, (data, peer) in enumerate(batch) if is_read(data) and newest[peer] != i}
+
+
+def receive_batch(sock):
+    batch = [sock.recvfrom(2048)]
+    while True:
+        try:
+            batch.append(sock.recvfrom(2048, socket.MSG_DONTWAIT))
+        except BlockingIOError:
+            return batch
+
+
 def serve_udp(sock, volumes, log, trace, refresh=None, patch_handler=None, activity=None):
     while True:
-        data, peer = sock.recvfrom(2048)
-        if len(data) > UDP_REQUEST.size and data[:4] == UDP_MAGIC and UDP_REQUEST.unpack_from(data)[1] == OP_LOG:
-            value = UDP_REQUEST.unpack_from(data)[2]
-            log({"event": "xbox-trace", "peer": peer[0],
-                 "text": data[UDP_REQUEST.size:].decode("utf-8", "replace"), "value": f"{value:08x}"})
-            continue
-        if len(data) == UDP_REQUEST.size and data[:4] == UDP_MAGIC:
-            _, op, _, _, _, volume = UDP_REQUEST.unpack(data)
-            if activity is not None:
-                if op == OP_INFO and volume == CATALOG_VOLUME:
-                    activity["playing"] = False
-                elif volume < CHEATS_VOLUME and op in (OP_READ, OP_SET_PATCH):
-                    activity["playing"] = True
-            if refresh and op == OP_INFO and volume == CATALOG_VOLUME:
-                refresh(volumes)
-        replies = udp_replies(volumes, data, patch_handler)
-        if replies is None:
-            log({"event": "udp-ignored", "peer": peer[0], "bytes": len(data)})
-            continue
-        for reply in replies:
-            sock.sendto(reply, peer)
-        _, op, request_id, length, offset, volume = UDP_REQUEST.unpack(data)
-        status = UDP_HEADER.unpack_from(replies[0])[2]
-        if status != OK:
-            log({"event": "udp-error", "peer": peer[0], "op": op, "id": request_id, "volume": volume,
-                 "offset": offset, "length": length, "status": status})
-        elif trace:
-            log({"event": "udp-request", "peer": peer[0], "op": op, "id": request_id, "volume": volume,
-                 "offset": offset, "length": length})
+        batch = receive_batch(sock)
+        skip = superseded_reads(batch)
+        for index, (data, peer) in enumerate(batch):
+            if index not in skip:
+                serve_datagram(sock, data, peer, volumes, log, trace, refresh, patch_handler, activity)
+
+
+def serve_datagram(sock, data, peer, volumes, log, trace, refresh, patch_handler, activity):
+    if len(data) > UDP_REQUEST.size and data[:4] == UDP_MAGIC and UDP_REQUEST.unpack_from(data)[1] == OP_LOG:
+        value = UDP_REQUEST.unpack_from(data)[2]
+        log({"event": "xbox-trace", "peer": peer[0],
+             "text": data[UDP_REQUEST.size:].decode("utf-8", "replace"), "value": f"{value:08x}"})
+        return
+    if len(data) == UDP_REQUEST.size and data[:4] == UDP_MAGIC:
+        _, op, _, _, _, volume = UDP_REQUEST.unpack(data)
+        if activity is not None:
+            if op == OP_INFO and volume == CATALOG_VOLUME:
+                activity["playing"] = False
+            elif volume < CHEATS_VOLUME and op in (OP_READ, OP_SET_PATCH):
+                activity["playing"] = True
+        if refresh and op == OP_INFO and volume == CATALOG_VOLUME:
+            refresh(volumes)
+    replies = udp_replies(volumes, data, patch_handler)
+    if replies is None:
+        log({"event": "udp-ignored", "peer": peer[0], "bytes": len(data)})
+        return
+    _, op, request_id, length, offset, volume = UDP_REQUEST.unpack(data)
+    for reply in replies:
+        sock.sendto(reply, peer)
+    status = UDP_HEADER.unpack_from(replies[0])[2]
+    if status != OK:
+        log({"event": "udp-error", "peer": peer[0], "op": op, "id": request_id, "volume": volume,
+             "offset": offset, "length": length, "status": status})
+    elif trace:
+        log({"event": "udp-request", "peer": peer[0], "op": op, "id": request_id, "volume": volume,
+             "offset": offset, "length": length})
 
 
 class Server(socketserver.ThreadingTCPServer):
@@ -323,13 +352,15 @@ def make_library_controllers(folders, metadata, log, cheat_folders=(), min_refre
         if activity is not None and activity.get("playing"):
             log({"event": "library-reload-deferred", "reason": "game-active"})
             return None
+        cache = getattr(metadata, "cache", None)
+        library.assign_volumes(games, cache / "volumes.json" if cache else None)
         new_vols = library_volumes(games, library.catalog(games), by_title)
         stale = [k for k in list(volumes.keys()) if k not in new_vols]
         volumes.update(new_vols)
         for k in stale:
             volumes.pop(k, None)
-        state["base_discs"] = {i: g.disc for i, g in enumerate(games)}
-        state["game_cheats"] = {i: by_title.get(g.title_id, []) for i, g in enumerate(games)}
+        state["base_discs"] = {g.volume: g.disc for g in games}
+        state["game_cheats"] = {g.volume: by_title.get(g.title_id, []) for g in games}
         state["patch_cache"] = {}
         state["sig"] = library_signature(folders, library.image_files, cheat_folders)
         state["last_check"] = time.monotonic()
