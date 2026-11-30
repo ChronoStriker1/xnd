@@ -168,7 +168,7 @@ static void write_jmp(uint32_t at, uint32_t target)
 
 static netdisk_t *load_module(void)
 {
-    uint8_t *base = MmAllocateContiguousMemoryEx(NETDISK_IMAGE_SIZE, 0x00100000, 0x00FFFFFF, 0, PAGE_READWRITE);
+    uint8_t *base = MmAllocateContiguousMemoryEx(NETDISK_IMAGE_SIZE, 0, 0x03FFFFFF, 0, PAGE_READWRITE);
     if (!base) {
         say("contiguous allocation of %u bytes failed\n", NETDISK_IMAGE_SIZE);
     }

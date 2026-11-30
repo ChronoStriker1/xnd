@@ -1725,34 +1725,42 @@ static void trigger_jump(menu_t *m, int dir)
 static bool load_catalog(menu_t *m, bool refresh_info, char *error, size_t error_size)
 {
     netdisk_t *mod = m->module;
-    if (refresh_info) {
-        int32_t st = mod->select(NETDISK_CATALOG_VOLUME);
-        if (!NT_SUCCESS(st)) {
-            snprintf(error, error_size, "server unreachable (%08lx)", (unsigned long)st);
+    uint8_t *data = NULL;
+    catalog_header_t *h = NULL;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (refresh_info || attempt > 0) {
+            int32_t st = mod->select(NETDISK_CATALOG_VOLUME);
+            if (!NT_SUCCESS(st)) {
+                snprintf(error, error_size, "server unreachable (%08lx)", (unsigned long)st);
+                m->catalog_ok = false;
+                return false;
+            }
+        }
+        if (mod->disk_size < sizeof(catalog_header_t) || mod->disk_size > 16u * 1024 * 1024) {
+            snprintf(error, error_size, "catalog size %lu is not plausible", (unsigned long)mod->disk_size);
             m->catalog_ok = false;
             return false;
         }
-    }
-    if (mod->disk_size < sizeof(catalog_header_t) || mod->disk_size > 16u * 1024 * 1024) {
-        snprintf(error, error_size, "catalog size %lu is not plausible", (unsigned long)mod->disk_size);
-        m->catalog_ok = false;
-        return false;
-    }
-    uint32_t size = (uint32_t)mod->disk_size;
-    uint8_t *data = malloc(size);
-    if (!data) {
-        snprintf(error, error_size, "out of memory for the catalog");
-        m->catalog_ok = false;
-        return false;
-    }
-    int32_t status = mod->fetch(NETDISK_CATALOG_VOLUME, 0, data, size);
-    catalog_header_t *h = (catalog_header_t *)data;
-    if (!NT_SUCCESS(status) || h->magic != CATALOG_MAGIC || h->record_size != sizeof(game_record_t) ||
-        sizeof *h + (uint64_t)h->count * sizeof(game_record_t) != size) {
-        snprintf(error, error_size, "catalog download failed (%08lx)", (unsigned long)status);
+        uint32_t size = (uint32_t)mod->disk_size;
+        data = malloc(size);
+        if (!data) {
+            snprintf(error, error_size, "out of memory for the catalog");
+            m->catalog_ok = false;
+            return false;
+        }
+        int32_t status = mod->fetch(NETDISK_CATALOG_VOLUME, 0, data, size);
+        h = (catalog_header_t *)data;
+        if (NT_SUCCESS(status) && h->magic == CATALOG_MAGIC && h->record_size == sizeof(game_record_t) &&
+            sizeof *h + (uint64_t)h->count * sizeof(game_record_t) == size) {
+            break;
+        }
         free(data);
-        m->catalog_ok = false;
-        return false;
+        data = NULL;
+        if (attempt == 1) {
+            snprintf(error, error_size, "catalog download failed (%08lx)", (unsigned long)status);
+            m->catalog_ok = false;
+            return false;
+        }
     }
     free_catalog(m);
     m->catalog_buf = data;

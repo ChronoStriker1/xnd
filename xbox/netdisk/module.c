@@ -190,8 +190,8 @@ __declspec(dllexport) netdisk_t netdisk = {
     .quiesce = nd_quiesce,
 };
 
-static descriptor_t g_rx_ring[RX_COUNT] __attribute__((aligned(16)));
-static descriptor_t g_tx_ring[TX_COUNT] __attribute__((aligned(16)));
+static volatile descriptor_t g_rx_ring[RX_COUNT] __attribute__((aligned(16)));
+static volatile descriptor_t g_tx_ring[TX_COUNT] __attribute__((aligned(16)));
 static uint8_t g_rx_buffers[RX_COUNT][BUF_LEN] __attribute__((aligned(4096)));
 static uint8_t g_tx_buffers[TX_COUNT][BUF_LEN] __attribute__((aligned(4096)));
 static uint32_t g_rx_head;
@@ -308,8 +308,8 @@ static void nic_stop(void)
 
 static bool nic_is_ours(void)
 {
-    return REG(NvRegRxRingPhysAddr) == MmGetPhysicalAddress(g_rx_ring) &&
-           REG(NvRegTxRingPhysAddr) == MmGetPhysicalAddress(g_tx_ring) &&
+    return REG(NvRegRxRingPhysAddr) == MmGetPhysicalAddress((PVOID)g_rx_ring) &&
+           REG(NvRegTxRingPhysAddr) == MmGetPhysicalAddress((PVOID)g_tx_ring) &&
            (REG(NvRegReceiverControl) & NVREG_RCVCTL_START) && REG(NvRegIrqMask) == 0;
 }
 
@@ -317,7 +317,9 @@ static void rx_give(uint32_t index)
 {
     g_rx_ring[index].paddr = MmGetPhysicalAddress(g_rx_buffers[index]);
     g_rx_ring[index].length = BUF_LEN;
+    __asm__ volatile("" ::: "memory");
     g_rx_ring[index].flags = NV_RX_AVAIL;
+    __asm__ volatile("" ::: "memory");
 }
 
 static bool nic_init(void)
@@ -352,7 +354,7 @@ static bool nic_init(void)
     REG(NvRegIrqStatus) = REG(NvRegIrqStatus);
     REG(NvRegMIIStatus) = REG(NvRegMIIStatus);
 
-    memset(g_tx_ring, 0, sizeof g_tx_ring);
+    memset((void *)g_tx_ring, 0, sizeof g_tx_ring);
     for (uint32_t i = 0; i < RX_COUNT; i++) {
         rx_give(i);
     }
@@ -374,8 +376,8 @@ static bool nic_init(void)
     REG(NvRegRxDeferral) = NVREG_RX_DEFERRAL_DEFAULT;
     REG(NvRegUnknownSetupReg7) = NVREG_UNKSETUP7_VAL1;
     REG(NvRegTxWatermark) = NVREG_UNKSETUP7_VAL1;
-    REG(NvRegTxRingPhysAddr) = MmGetPhysicalAddress(g_tx_ring);
-    REG(NvRegRxRingPhysAddr) = MmGetPhysicalAddress(g_rx_ring);
+    REG(NvRegTxRingPhysAddr) = MmGetPhysicalAddress((PVOID)g_tx_ring);
+    REG(NvRegRxRingPhysAddr) = MmGetPhysicalAddress((PVOID)g_rx_ring);
     REG(NvRegRingSizes) = (RX_COUNT - 1) << 16 | (TX_COUNT - 1);
     REG(NvRegAdapterControl) = (1 << NVREG_ADAPTCTL_PHYSHIFT) | NVREG_ADAPTCTL_PHYVALID;
     REG(NvRegMIISpeed) = NVREG_MIISPEED_BIT8 | NVREG_MIIDELAY;
@@ -403,6 +405,9 @@ static bool nic_init(void)
     REG(NvRegTransmitterControl) |= NVREG_XMITCTL_START;
     REG(NvRegReceiverControl) |= NVREG_RCVCTL_START;
     REG(NvRegTxRxControl) = NVREG_TXRXCTL_KICK | NVREG_TXRXCTL_GET;
+    for (int i = 0; i < 20; i++) {
+        stall_us(1000);
+    }
     netdisk.stats.nic_inits++;
     if (phy) {
         g_server_mac_known = false;
@@ -414,9 +419,9 @@ static bool nic_init(void)
 static uint8_t *tx_buffer(void)
 {
     uint32_t i = g_tx_next;
-    ULONG start = now_ms();
-    while (g_tx_ring[i].flags & NV_TX_VALID) {
-        if (now_ms() - start > 200) {
+    for (uint32_t waited = 0; g_tx_ring[i].flags & NV_TX_VALID; waited++) {
+        stall_us(10);
+        if (waited > 20000) {
             trace("tx: slot stuck, flags", i << 16 | g_tx_ring[i].flags);
             g_tx_ring[i].flags = 0;
             break;
@@ -435,7 +440,9 @@ static void tx_send(uint32_t length)
     }
     g_tx_ring[i].paddr = MmGetPhysicalAddress(g_tx_buffers[i]);
     g_tx_ring[i].length = (uint16_t)(length - 1);
+    __asm__ volatile("" ::: "memory");
     g_tx_ring[i].flags = NV_TX_VALID | NV_TX_LASTPACKET;
+    __asm__ volatile("" ::: "memory");
     g_tx_next = (i + 1) % TX_COUNT;
     REG(NvRegTxRxControl) = NVREG_TXRXCTL_KICK;
 }
@@ -600,13 +607,13 @@ static void patch_kernel_init_section(bool hide)
     }
 }
 
-// Report the Ethernet cable as unplugged to titles so XNet skips DHCP and Live
-// traffic while netdisk owns the NIC for disc reads.
+// Report the Ethernet PHY as disconnected to titles so XNet aborts NvnInit before
+// connecting a competing NIC ISR or reprogramming the MAC while netdisk owns the NIC.
 static NTSTATUS NTAPI hook_phy_initialize(BOOLEAN force_reset, PVOID parameter)
 {
     (void)force_reset;
     (void)parameter;
-    return STATUS_SUCCESS;
+    return ND_STATUS_DEVICE_NOT_CONNECTED;
 }
 
 static DWORD NTAPI hook_phy_get_link_state(BOOLEAN update)
@@ -621,6 +628,7 @@ static void hook_title_compat(bool enable)
     if (enable == g_hooked) {
         return;
     }
+
     set_export(ORDINAL_PHY_INITIALIZE, enable ? (void *)hook_phy_initialize : (void *)PhyInitialize);
     set_export(ORDINAL_PHY_GET_LINK_STATE, enable ? (void *)hook_phy_get_link_state : (void *)PhyGetLinkState);
     g_hooked = enable;
@@ -714,7 +722,7 @@ static void handle_udp(const uint8_t *ip, uint32_t length, transfer_t *t)
 static void poll_rx(transfer_t *t)
 {
     for (int budget = 0; budget < RX_COUNT; budget++) {
-        descriptor_t *d = &g_rx_ring[g_rx_head];
+        volatile descriptor_t *d = &g_rx_ring[g_rx_head];
         uint16_t flags = d->flags;
         if (flags & NV_RX_AVAIL) {
             break;
@@ -1257,7 +1265,7 @@ void __cdecl netdisk_boot(void)
         netdisk.stats.last_status = start_worker();
     }
     hook_title_compat(true);
-    g_debug_budget = 40;
+    g_debug_budget = 0;
     g_boot_reads = 0;
     trace("boot: device", (uint32_t)netdisk.stats.last_status);
     trace("boot: rx head flags", g_rx_ring[g_rx_head].flags);
