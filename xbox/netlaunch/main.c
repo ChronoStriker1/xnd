@@ -535,8 +535,9 @@ int main(void)
     }
     if (g_mode == MODE_MENU) {
         char error[160];
-        uint32_t volume;
-        menu_choice_t choice = run_menu(m, g_server, &volume, error, sizeof error);
+        uint32_t volume = 0;
+        uint32_t patch_mask = 0;
+        menu_choice_t choice = run_menu(m, g_server, &volume, &patch_mask, error, sizeof error);
         if (choice == MENU_DASHBOARD) {
             m->quiesce();
             HalReturnToFirmware(HalQuickRebootRoutine);
@@ -545,12 +546,17 @@ int main(void)
             say("%s\n", error);
             finish(30);
         }
-        int32_t status = m->select(volume);
+        int32_t status = m->set_patches(volume, patch_mask);
+        if (!NT_SUCCESS(status) && patch_mask == 0) {
+            status = m->select(volume);
+        }
         if (!NT_SUCCESS(status)) {
-            say("selecting volume %u failed: %08x\n", volume, status);
+            say("selecting volume %u (patches %08x) failed: %08x\n", volume, patch_mask, status);
             finish(30);
         }
-        say("volume %u, %llu bytes\n", volume, m->disk_size);
+        say("volume %u, %llu bytes (patches %08x, mem ops %u)\n", volume, m->disk_size, patch_mask, m->cheat_count);
+    } else {
+        m->cheat_count = 0;
     }
     if (!attach_netdisk()) {
         say("RESULT FAIL\n");

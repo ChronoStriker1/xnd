@@ -310,8 +310,13 @@ def igdb_release_date(game, region):
     return ""
 
 
-def cover_pixels(image_bytes):
+def cover_pixels(image_bytes, cache_path=None):
     """Scale and pad a cover image to COVER_WIDTH x COVER_HEIGHT BGRA, or b'' without ffmpeg."""
+    expected = COVER_WIDTH * COVER_HEIGHT * 4
+    if cache_path is not None and cache_path.is_file():
+        cached = cache_path.read_bytes()
+        if len(cached) == expected:
+            return cached
     if not image_bytes or not shutil.which("ffmpeg"):
         return b""
     scale = (f"scale={COVER_WIDTH}:{COVER_HEIGHT}:force_original_aspect_ratio=decrease,"
@@ -319,8 +324,12 @@ def cover_pixels(image_bytes):
     result = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", "pipe:0", "-vf", scale, "-frames:v", "1",
                              "-f", "rawvideo", "-pix_fmt", "bgra", "pipe:1"],
                             input=image_bytes, capture_output=True, timeout=30)
-    expected = COVER_WIDTH * COVER_HEIGHT * 4
-    return result.stdout if result.returncode == 0 and len(result.stdout) == expected else b""
+    if result.returncode == 0 and len(result.stdout) == expected:
+        if cache_path is not None:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_bytes(result.stdout)
+        return result.stdout
+    return b""
 
 
 def image_files(folders):
@@ -350,7 +359,8 @@ def scan(folders, metadata, log=print):
             continue
         disc, title_id, xbe_title, regions = probed
         info, cover = metadata.lookup(title_id, xbe_title, regions)
-        game = Game(path, disc, title_id, xbe_title, regions, info, cover_pixels(cover))
+        bgra_cache = (metadata.cache / "covers" / f"{title_id:08X}.bgra") if getattr(metadata, "cache", None) else None
+        game = Game(path, disc, title_id, xbe_title, regions, info, cover_pixels(cover, bgra_cache))
         games.append(game)
         log({"event": "image-indexed", "file": path.name, "serial": game.serial, "title": info.title,
              "sources": info.sources, "cover": bool(game.cover)})

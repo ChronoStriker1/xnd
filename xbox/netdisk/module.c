@@ -166,6 +166,8 @@ static int32_t nd_install(void);
 static int32_t nd_uninstall(void);
 static int32_t nd_fetch(uint32_t volume, uint64_t offset, void *buffer, uint32_t length);
 static int32_t nd_select(uint32_t volume);
+static int32_t nd_set_patches(uint32_t volume, uint32_t mask);
+static int32_t nd_info(uint32_t volume, uint64_t *size_out);
 static void nd_quiesce(void);
 void netdisk_boot_stub(void);
 static int32_t nd_read(uint64_t offset, void *buffer, uint32_t length);
@@ -183,6 +185,8 @@ __declspec(dllexport) netdisk_t netdisk = {
     .uninstall = nd_uninstall,
     .fetch = nd_fetch,
     .select = nd_select,
+    .set_patches = nd_set_patches,
+    .info = nd_info,
     .quiesce = nd_quiesce,
 };
 
@@ -769,7 +773,8 @@ static int32_t transfer_run(transfer_t *t, uint32_t op, uint64_t offset)
     }
     t->id = ++g_request_id;
     ULONG start = now_ms();
-    ULONG wait = 20;
+    ULONG wait = (op == NLU2_OP_SET_PATCH) ? 500 : 20;
+    bool keep_id = (op == NLU2_OP_INFO || op == NLU2_OP_SET_PATCH);
     send_request(op, t->id, t->length, offset, t->volume);
     ULONG sent = start;
     for (;;) {
@@ -790,7 +795,9 @@ static int32_t transfer_run(transfer_t *t, uint32_t op, uint64_t offset)
             }
             trace("resend: offset", (uint32_t)offset);
             REG(NvRegTxRxControl) = NVREG_TXRXCTL_GET;
-            t->id = ++g_request_id;
+            if (!keep_id) {
+                t->id = ++g_request_id;
+            }
             memset(t->received, 0, sizeof t->received);
             t->received_bytes = 0;
             send_request(op, t->id, t->length, offset, t->volume);
@@ -959,13 +966,20 @@ static void process_read(PIRP irp)
 static LIST_ENTRY g_queue;
 static KEVENT g_queue_event;
 static bool g_worker_running;
+static bool g_cheat_active;
+static bool g_cheat_logged;
+static ULONG g_boot_tick;
+static ULONG g_last_cheat_tick;
+
+static void apply_cheats(void);
 
 static void NTAPI worker(PVOID context)
 {
     (void)context;
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
     for (;;) {
-        KeWaitForSingleObject(&g_queue_event, Executive, KernelMode, FALSE, NULL);
+        LARGE_INTEGER wait_50ms = {.QuadPart = -500000LL};
+        KeWaitForSingleObject(&g_queue_event, Executive, KernelMode, FALSE, g_cheat_active ? &wait_50ms : NULL);
         for (;;) {
             KIRQL irql = KeRaiseIrqlToDpcLevel();
             PLIST_ENTRY entry = g_queue.Flink;
@@ -977,6 +991,13 @@ static void NTAPI worker(PVOID context)
             entry->Flink->Blink = &g_queue;
             KfLowerIrql(irql);
             process_read(CONTAINING_RECORD(entry, IRP, Tail.Overlay.ListEntry));
+        }
+        if (g_cheat_active && netdisk.cheat_count) {
+            ULONG now = KeTickCount;
+            if (now - g_boot_tick >= 3000 && now - g_last_cheat_tick >= 50) {
+                g_last_cheat_tick = now;
+                apply_cheats();
+            }
         }
     }
 }
@@ -1080,17 +1101,157 @@ static bool launching_disc(void)
     return true;
 }
 
+static bool cheat_addr_ok(uint32_t addr, uint32_t size)
+{
+    if (addr < 0x00010000u || addr >= 0x08000000u || addr + size < addr || addr + size > 0x08000000u) {
+        return false;
+    }
+    if (!MmIsAddressValid((PVOID)addr)) {
+        return false;
+    }
+    if (((addr ^ (addr + size - 1)) & ~0xFFFu) && !MmIsAddressValid((PVOID)(addr + size - 1))) {
+        return false;
+    }
+    uint32_t phys = MmGetPhysicalAddress((PVOID)addr);
+    if (phys >= 0x04000000u) {
+        return false;
+    }
+    return true;
+}
+
+static bool cheat_write(uint32_t addr, const void *data, uint32_t size)
+{
+    if (!cheat_addr_ok(addr, size)) {
+        return false;
+    }
+    uint32_t page_left = 0x1000u - (addr & 0xFFFu);
+    if (size <= page_left) {
+        return store_page((uint8_t *)addr, (const uint8_t *)data, size);
+    }
+    return store_page((uint8_t *)addr, (const uint8_t *)data, page_left) &&
+           store_page((uint8_t *)(addr + page_left), (const uint8_t *)data + page_left, size - page_left);
+}
+
+static void apply_cheats(void)
+{
+    uint32_t count = netdisk.cheat_count;
+    if (count > NETDISK_MAX_CHEAT_OPS) {
+        count = NETDISK_MAX_CHEAT_OPS;
+    }
+    bool log_this = !g_cheat_logged;
+    if (log_this) {
+        g_cheat_logged = true;
+        trace("cheats: run", count);
+    }
+    uint32_t ptr = 0;
+    bool skip_next = false;
+    uint32_t writes = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const netdisk_cheat_op_t *c = &netdisk.cheats[i];
+        if (skip_next) {
+            skip_next = false;
+            continue;
+        }
+        switch (c->op) {
+        case NETDISK_CHEAT_WRITE8: {
+            uint8_t v = (uint8_t)c->value;
+            if (cheat_write(c->addr, &v, 1)) {
+                writes++;
+            }
+            break;
+        }
+        case NETDISK_CHEAT_WRITE16: {
+            uint16_t v = (uint16_t)c->value;
+            if (cheat_write(c->addr, &v, 2)) {
+                writes++;
+            }
+            break;
+        }
+        case NETDISK_CHEAT_WRITE32: {
+            uint32_t v = c->value;
+            if (cheat_write(c->addr, &v, 4)) {
+                writes++;
+            }
+            break;
+        }
+        case NETDISK_CHEAT_IF_EQ32:
+        case NETDISK_CHEAT_IF_NE32:
+        case NETDISK_CHEAT_IF_LT32:
+        case NETDISK_CHEAT_IF_GT32: {
+            if (!cheat_addr_ok(c->addr, 4)) {
+                skip_next = true;
+                break;
+            }
+            uint32_t cur = *(volatile uint32_t *)c->addr;
+            bool ok = (c->op == NETDISK_CHEAT_IF_EQ32) ? (cur == c->value)
+                      : (c->op == NETDISK_CHEAT_IF_NE32) ? (cur != c->value)
+                      : (c->op == NETDISK_CHEAT_IF_LT32) ? (cur < c->value)
+                                                         : (cur > c->value);
+            if (!ok) {
+                skip_next = true;
+            }
+            break;
+        }
+        case NETDISK_CHEAT_PTR_LOAD: {
+            uint32_t base = c->addr ? c->addr : ptr;
+            if (cheat_addr_ok(base, 4)) {
+                uint32_t loaded = *(volatile uint32_t *)base;
+                ptr = loaded ? loaded + c->extra : 0;
+            } else {
+                ptr = 0;
+            }
+            break;
+        }
+        case NETDISK_CHEAT_PTR_WRITE8: {
+            uint32_t target = ptr ? ptr + c->extra : 0;
+            uint8_t v = (uint8_t)c->value;
+            if (target && cheat_write(target, &v, 1)) {
+                writes++;
+            }
+            break;
+        }
+        case NETDISK_CHEAT_PTR_WRITE16: {
+            uint32_t target = ptr ? ptr + c->extra : 0;
+            uint16_t v = (uint16_t)c->value;
+            if (target && cheat_write(target, &v, 2)) {
+                writes++;
+            }
+            break;
+        }
+        case NETDISK_CHEAT_PTR_WRITE32: {
+            uint32_t target = ptr ? ptr + c->extra : 0;
+            uint32_t v = c->value;
+            if (target && cheat_write(target, &v, 4)) {
+                writes++;
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    if (log_this) {
+        trace("cheats: done", writes);
+    }
+}
+
 void __cdecl netdisk_boot(void)
 {
     netdisk.stats.boots++;
+    g_cheat_active = false;
+    g_cheat_logged = false;
     hook_title_compat(false);
     g_device = NULL;
     g_worker_running = false;
     if (!netdisk.device_on_every_boot && !launching_disc()) {
+        netdisk.cheat_count = 0;
         netdisk.stats.last_status = STATUS_SUCCESS;
         trace("boot: not a disc launch, no device", (uint32_t)LaunchDataPage);
         return;
     }
+    g_boot_tick = KeTickCount;
+    g_last_cheat_tick = g_boot_tick;
+    g_cheat_active = (netdisk.cheat_count > 0);
     netdisk.stats.last_status = create_device();
     if (NT_SUCCESS(netdisk.stats.last_status)) {
         netdisk.stats.last_status = start_worker();
@@ -1145,6 +1306,8 @@ static int32_t nd_uninstall(void)
     if (!lock()) {
         return ND_STATUS_INVALID_DEVICE_STATE;
     }
+    g_cheat_active = false;
+    netdisk.cheat_count = 0;
     hook_title_compat(false);
     release_nic();
     if (g_device) {
@@ -1177,6 +1340,39 @@ static int32_t nd_select(uint32_t volume)
         netdisk.volume = volume;
         netdisk.disk_size = (uint64_t)get_le32(info) | (uint64_t)get_le32(info + 4) << 32;
         netdisk.disk_crc32 = get_le32(info + 12);
+    }
+    unlock();
+    return status;
+}
+
+static int32_t nd_set_patches(uint32_t volume, uint32_t mask)
+{
+    if (!lock()) {
+        return ND_STATUS_INVALID_DEVICE_STATE;
+    }
+    uint8_t info[16];
+    uint32_t timeout = netdisk.game_timeout_ms > 30000 ? netdisk.game_timeout_ms : 30000;
+    transfer_t t = {.volume = volume, .length = sizeof info, .linear = info, .timeout_ms = timeout};
+    int32_t status = transfer_run(&t, NLU2_OP_SET_PATCH, mask);
+    if (NT_SUCCESS(status)) {
+        netdisk.volume = volume;
+        netdisk.disk_size = (uint64_t)get_le32(info) | (uint64_t)get_le32(info + 4) << 32;
+        netdisk.disk_crc32 = get_le32(info + 12);
+    }
+    unlock();
+    return status;
+}
+
+static int32_t nd_info(uint32_t volume, uint64_t *size_out)
+{
+    if (!lock()) {
+        return ND_STATUS_INVALID_DEVICE_STATE;
+    }
+    uint8_t info[16];
+    transfer_t t = {.volume = volume, .length = sizeof info, .linear = info, .timeout_ms = netdisk.timeout_ms};
+    int32_t status = transfer_run(&t, NLU2_OP_INFO, 0);
+    if (NT_SUCCESS(status) && size_out) {
+        *size_out = (uint64_t)get_le32(info) | (uint64_t)get_le32(info + 4) << 32;
     }
     unlock();
     return status;

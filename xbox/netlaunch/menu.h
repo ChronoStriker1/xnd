@@ -8,6 +8,7 @@
 
 typedef enum { MENU_FAILED, MENU_PLAY, MENU_DASHBOARD } menu_choice_t;
 
-menu_choice_t run_menu(netdisk_t *module, const char *server, uint32_t *volume, char *error, size_t error_size);
+menu_choice_t run_menu(netdisk_t *module, const char *server, uint32_t *volume, uint32_t *patch_mask, char *error,
+                       size_t error_size);
 
 #endif

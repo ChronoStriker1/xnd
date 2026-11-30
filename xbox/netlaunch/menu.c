@@ -7,11 +7,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <xboxkrnl/xboxkrnl.h>
+#include <usbh_lib.h>
 
 #include "../netdisk/netdisk.h"
 #include "menu.h"
 
 #define CATALOG_MAGIC 0x31434C4Eu
+#define CHEATS_MAGIC 0x31484358u
+#define CHEAT_FLAG_XBE 1u
+#define CHEAT_FLAG_MEM 2u
+#define MAX_CHEAT_MASKS 128
+#define CHEAT_ROWS 7
 #define SCREEN_W 640
 #define SCREEN_H 480
 #define MARGIN_X 36
@@ -88,14 +94,37 @@ typedef struct __attribute__((packed)) {
 
 _Static_assert(sizeof(game_record_t) == 1544, "catalog record layout");
 
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint32_t count;
+    uint32_t record_size;
+    uint32_t op_count;
+} cheat_header_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t flags;
+    uint16_t mem_op_offset;
+    uint16_t mem_op_count;
+    char name[64];
+    char description[184];
+} cheat_record_t;
+
+_Static_assert(sizeof(cheat_record_t) == 256, "cheat record layout");
+
+typedef struct {
+    uint32_t title_id;
+    uint32_t mask;
+} cheat_mask_entry_t;
+
 typedef enum { VIEW_LIST = 0, VIEW_GRID = 1, VIEW_CAROUSEL = 2, VIEW_COMPACT = 3, VIEW_COUNT = 4 } view_mode_t;
 typedef enum { SORT_TITLE = 0, SORT_DATE = 1, SORT_REGION = 2, SORT_GENRE = 3, SORT_SIZE = 4, SORT_COUNT = 5 } sort_mode_t;
 typedef enum { FILTER_ALL = 0, FILTER_FAVORITES = 1, FILTER_RECENT = 2, FILTER_COUNT = 3 } filter_mode_t;
 typedef enum { REG_ALL = 0, REG_NTSCU = 1, REG_NTSCJ = 2, REG_PAL = 3, REG_COUNT = 4 } region_filter_t;
-typedef enum { OVERLAY_NONE = 0, OVERLAY_INFO = 1, OVERLAY_OPTIONS = 2 } overlay_mode_t;
+typedef enum { OVERLAY_NONE = 0, OVERLAY_INFO = 1, OVERLAY_OPTIONS = 2, OVERLAY_CHEATS = 3 } overlay_mode_t;
 
 enum {
-    OPT_VIEW = 0,
+    OPT_CHEATS = 0,
+    OPT_VIEW,
     OPT_SORT,
     OPT_FILTER,
     OPT_REGION,
@@ -141,6 +170,18 @@ typedef struct {
     uint32_t recents[MAX_RECENTS];
     int recent_count;
     uint32_t last_title_id;
+
+    cheat_mask_entry_t cheat_masks[MAX_CHEAT_MASKS];
+    int cheat_mask_count;
+    uint8_t *cheat_buf;
+    uint32_t cheat_vol;
+    bool cheat_loaded;
+    cheat_record_t *cheat_records;
+    uint32_t cheat_record_count;
+    netdisk_cheat_op_t *cheat_ops;
+    uint32_t cheat_op_count;
+    int cheat_sel;
+    int cheat_top;
 
     SDL_Surface *screen;
     TTF_Font *font;
@@ -408,6 +449,51 @@ static void record_recent(menu_t *m, uint32_t title_id)
     m->recents[0] = title_id;
 }
 
+static uint32_t get_cheat_mask(const menu_t *m, uint32_t title_id)
+{
+    for (int i = 0; i < m->cheat_mask_count; i++) {
+        if (m->cheat_masks[i].title_id == title_id) {
+            return m->cheat_masks[i].mask;
+        }
+    }
+    return 0;
+}
+
+static void set_cheat_mask(menu_t *m, uint32_t title_id, uint32_t mask)
+{
+    if (!title_id) {
+        return;
+    }
+    for (int i = 0; i < m->cheat_mask_count; i++) {
+        if (m->cheat_masks[i].title_id == title_id) {
+            if (mask == 0) {
+                for (int j = i; j + 1 < m->cheat_mask_count; j++) {
+                    m->cheat_masks[j] = m->cheat_masks[j + 1];
+                }
+                m->cheat_mask_count--;
+            } else {
+                m->cheat_masks[i].mask = mask;
+            }
+            return;
+        }
+    }
+    if (mask != 0 && m->cheat_mask_count < MAX_CHEAT_MASKS) {
+        m->cheat_masks[m->cheat_mask_count].title_id = title_id;
+        m->cheat_masks[m->cheat_mask_count].mask = mask;
+        m->cheat_mask_count++;
+    }
+}
+
+static int count_bits(uint32_t v)
+{
+    int n = 0;
+    while (v) {
+        n += (int)(v & 1u);
+        v >>= 1;
+    }
+    return n;
+}
+
 static void load_state(menu_t *m)
 {
     FILE *f = fopen(STATE_PATH, "r");
@@ -442,6 +528,14 @@ static void load_state(menu_t *m)
             if (id && recent_rank(m, id) < 0) {
                 m->recents[m->recent_count++] = id;
             }
+        } else if (strncmp(line, "cheat=", 6) == 0) {
+            char *eq = strchr(line + 6, '=');
+            if (eq) {
+                *eq = 0;
+                uint32_t id = (uint32_t)strtoul(line + 6, NULL, 16);
+                uint32_t mask = (uint32_t)strtoul(eq + 1, NULL, 16);
+                set_cheat_mask(m, id, mask);
+            }
         }
     }
     fclose(f);
@@ -464,6 +558,12 @@ static void save_state(const menu_t *m)
     }
     for (int i = 0; i < m->recent_count; i++) {
         fprintf(f, "recent=%08lx\n", (unsigned long)m->recents[i]);
+    }
+    for (int i = 0; i < m->cheat_mask_count; i++) {
+        if (m->cheat_masks[i].mask) {
+            fprintf(f, "cheat=%08lx=%08lx\n", (unsigned long)m->cheat_masks[i].title_id,
+                    (unsigned long)m->cheat_masks[i].mask);
+        }
     }
     fclose(f);
 }
@@ -653,8 +753,97 @@ static game_record_t *selected_game(menu_t *m)
     return &m->games[m->visible[m->selected]];
 }
 
+static void free_game_cheats(menu_t *m)
+{
+    free(m->cheat_buf);
+    m->cheat_buf = NULL;
+    m->cheat_records = NULL;
+    m->cheat_record_count = 0;
+    m->cheat_ops = NULL;
+    m->cheat_op_count = 0;
+    m->cheat_vol = 0;
+    m->cheat_loaded = false;
+    m->cheat_sel = 0;
+    m->cheat_top = 0;
+}
+
+static bool load_game_cheats(menu_t *m, uint32_t game_vol)
+{
+    if (m->cheat_loaded && m->cheat_vol == game_vol) {
+        return true;
+    }
+    free_game_cheats(m);
+    uint64_t sz = 0;
+    int32_t st = m->module->info(NETDISK_CHEATS_VOLUME | game_vol, &sz);
+    if (!NT_SUCCESS(st) || sz < sizeof(cheat_header_t) || sz > 256u * 1024u) {
+        snprintf(m->status, sizeof m->status, "Unable to fetch cheats (%08lx)", (unsigned long)st);
+        m->cheat_loaded = true;
+        m->cheat_vol = game_vol;
+        return false;
+    }
+    uint8_t *buf = malloc((size_t)sz);
+    if (!buf) {
+        snprintf(m->status, sizeof m->status, "Out of memory loading cheats");
+        return false;
+    }
+    st = m->module->fetch(NETDISK_CHEATS_VOLUME | game_vol, 0, buf, (uint32_t)sz);
+    cheat_header_t *h = (cheat_header_t *)buf;
+    uint64_t expected = sizeof *h + (uint64_t)h->count * sizeof(cheat_record_t) +
+                        (uint64_t)h->op_count * sizeof(netdisk_cheat_op_t);
+    if (!NT_SUCCESS(st) || h->magic != CHEATS_MAGIC || h->record_size != sizeof(cheat_record_t) || expected != sz) {
+        free(buf);
+        snprintf(m->status, sizeof m->status, "Invalid cheats catalog (%08lx)", (unsigned long)st);
+        m->cheat_loaded = true;
+        m->cheat_vol = game_vol;
+        return false;
+    }
+    m->cheat_buf = buf;
+    m->cheat_vol = game_vol;
+    m->cheat_loaded = true;
+    m->cheat_record_count = h->count;
+    m->cheat_records = (cheat_record_t *)(buf + sizeof *h);
+    m->cheat_op_count = h->op_count;
+    m->cheat_ops = (netdisk_cheat_op_t *)(buf + sizeof *h + (size_t)h->count * sizeof(cheat_record_t));
+    for (uint32_t i = 0; i < m->cheat_record_count; i++) {
+        m->cheat_records[i].name[sizeof m->cheat_records[i].name - 1] = 0;
+        m->cheat_records[i].description[sizeof m->cheat_records[i].description - 1] = 0;
+    }
+    return true;
+}
+
+static void stage_memory_cheats(menu_t *m, const game_record_t *g, uint32_t mask)
+{
+    m->module->cheat_count = 0;
+    if (!g || mask == 0) {
+        return;
+    }
+    if (!load_game_cheats(m, g->volume)) {
+        return;
+    }
+    uint32_t out = 0;
+    uint32_t limit = m->cheat_record_count < 32 ? m->cheat_record_count : 32;
+    for (uint32_t i = 0; i < limit; i++) {
+        if (!(mask & (1u << i))) {
+            continue;
+        }
+        const cheat_record_t *r = &m->cheat_records[i];
+        if (!(r->flags & CHEAT_FLAG_MEM) || !r->mem_op_count) {
+            continue;
+        }
+        for (uint32_t k = 0; k < r->mem_op_count && out < NETDISK_MAX_CHEAT_OPS; k++) {
+            uint32_t idx = (uint32_t)r->mem_op_offset + k;
+            if (idx >= m->cheat_op_count) {
+                break;
+            }
+            m->module->cheats[out++] = m->cheat_ops[idx];
+        }
+    }
+    m->module->cheat_count = out;
+}
+
 static void free_catalog(menu_t *m)
 {
+    free_game_cheats(m);
     if (m->covers) {
         for (uint32_t i = 0; i < m->count; i++) {
             if (m->covers[i]) {
@@ -898,9 +1087,11 @@ static void draw_footer(menu_t *m)
         if (!m->catalog_ok) {
             text = "A  Retry connection        Back  Dashboard";
         } else if (m->overlay == OVERLAY_INFO) {
-            text = "Up/Down  Scroll      A  Play      X  Favorite      B / White  Close";
+            text = "Up/Down Scroll    A Play    Y Cheats    X Fav    B/Wht Close";
         } else if (m->overlay == OVERLAY_OPTIONS) {
-            text = "Up/Down  Select      Left/Right/A  Change      B / Start  Close";
+            text = "Up/Down Select    Left/Right/A Change    B/Start Close";
+        } else if (m->overlay == OVERLAY_CHEATS) {
+            text = "Up/Down Select    A Toggle    X Clear All    B/Back Close";
         } else {
             text = "A Play   Y View   X Fav   Wht Info   Blk Filter   LT/RT Jump   Start Menu";
         }
@@ -984,7 +1175,12 @@ static void render_list_view(menu_t *m)
         y += draw_text(m, m->small, g->serial, x, y, DIM, w);
     }
     format_size(g->size, line, sizeof line);
-    draw_text(m, m->small, line, x, y, DIM, w);
+    y += draw_text(m, m->small, line, x, y, DIM, w);
+    int active_cheats = count_bits(get_cheat_mask(m, g->title_id));
+    if (active_cheats > 0) {
+        snprintf(line, sizeof line, "Cheats: %d active", active_cheats);
+        draw_text(m, m->small, line, x, y + 2, GOLD, w);
+    }
 
     int py = LIST_Y + COVER_SHOWN_H + 8;
     int pw = SCREEN_W - MARGIN_X - PANEL_X;
@@ -1170,8 +1366,15 @@ static void render_info_overlay(menu_t *m)
         snprintf(line, sizeof line, "Genre: %s", g->genre);
         ty += draw_text(m, m->small, line, tx, ty, DIM, tw) + 2;
     }
-    snprintf(line, sizeof line, "Serial: %s   File: %s", g->serial[0] ? g->serial : "-", g->file);
-    draw_text(m, m->small, line, tx, ty, MUTED, tw);
+    int active_cheats = count_bits(get_cheat_mask(m, g->title_id));
+    if (active_cheats > 0) {
+        snprintf(line, sizeof line, "Serial: %s   •   Cheats: %d enabled   (Y to edit)",
+                 g->serial[0] ? g->serial : "-", active_cheats);
+        draw_text(m, m->small, line, tx, ty, GOLD, tw);
+    } else {
+        snprintf(line, sizeof line, "Serial: %s   File: %s", g->serial[0] ? g->serial : "-", g->file);
+        draw_text(m, m->small, line, tx, ty, MUTED, tw);
+    }
 
     int sy = y + 146;
     fill_rect(m->screen, x + 14, sy - 4, w - 28, 1, BORDER_DIM);
@@ -1196,27 +1399,41 @@ static void render_info_overlay(menu_t *m)
 
 static void render_options_overlay(menu_t *m)
 {
-    int x = 110, y = 72, w = SCREEN_W - 220, h = 336;
+    int x = 104, y = 58, w = SCREEN_W - 208, h = 362;
     fill_rect(m->screen, x, y, w, h, DARK);
     draw_border(m->screen, x, y, w, h, 2, ACCENT);
     fill_rect(m->screen, x + 2, y + 2, w - 4, 34, BAR_BG);
     draw_text(m, m->bold, "XND Options", x + 16, y + 8, ACCENT, w - 32);
 
     const char *labels[OPT_COUNT] = {
-        "View Mode",     "Sort By",       "Filter List",   "Filter Region", "Filter Letter",
-        "Read Timeout",  "Reload Game List", "Reset All Filters", "Return to Dashboard",
+        "Game Cheats / Patches", "View Mode",      "Sort By",       "Filter List",   "Filter Region",
+        "Filter Letter",         "Read Timeout",   "Reload Game List", "Reset All Filters", "Return to Dashboard",
     };
     char val[48];
     for (int i = 0; i < OPT_COUNT; i++) {
-        int ry = y + 46 + i * 30;
+        int ry = y + 44 + i * 31;
         bool sel = (i == m->option_sel);
         if (sel) {
             fill_rect(m->screen, x + 10, ry - 2, w - 20, 26, SEL_BG);
             fill_rect(m->screen, x + 10, ry - 2, 3, 26, ACCENT);
         }
-        draw_text(m, m->font, labels[i], x + 20, ry, sel ? WHITE : DIM, 195);
+        draw_text(m, m->font, labels[i], x + 20, ry, sel ? WHITE : DIM, 220);
         val[0] = 0;
         switch (i) {
+        case OPT_CHEATS: {
+            game_record_t *g = selected_game(m);
+            if (!g) {
+                snprintf(val, sizeof val, "None");
+            } else {
+                int active = count_bits(get_cheat_mask(m, g->title_id));
+                if (active > 0) {
+                    snprintf(val, sizeof val, "%d active >", active);
+                } else {
+                    snprintf(val, sizeof val, "Open >");
+                }
+            }
+            break;
+        }
         case OPT_VIEW:
             snprintf(val, sizeof val, "< %s >", VIEW_NAMES[m->view]);
             break;
@@ -1250,9 +1467,99 @@ static void render_options_overlay(menu_t *m)
         }
         if (val[0]) {
             int vw = text_width(m->small, val);
-            draw_text(m, m->small, val, x + w - 20 - vw, ry + 3, sel ? ACCENT : DIM, vw + 4);
+            SDL_Color vc = (i == OPT_CHEATS && strstr(val, "active")) ? GOLD : (sel ? ACCENT : DIM);
+            draw_text(m, m->small, val, x + w - 20 - vw, ry + 3, vc, vw + 4);
         }
     }
+}
+
+static void render_cheats_overlay(menu_t *m)
+{
+    game_record_t *g = selected_game(m);
+    int x = 48, y = 44, w = SCREEN_W - 96, h = SCREEN_H - 92;
+    fill_rect(m->screen, x, y, w, h, DARK);
+    draw_border(m->screen, x, y, w, h, 2, ACCENT);
+    fill_rect(m->screen, x + 2, y + 2, w - 4, 36, BAR_BG);
+    draw_text(m, m->bold, "Cheats & Patches", x + 14, y + 9, ACCENT, 200);
+    if (g) {
+        char right[96];
+        snprintf(right, sizeof right, "%.36s  [%08lX]", g->title, (unsigned long)g->title_id);
+        int rw = text_width(m->small, right);
+        int max_rw = w - 210;
+        if (rw > max_rw) {
+            rw = max_rw;
+        }
+        draw_text(m, m->small, right, x + w - 14 - rw, y + 12, DIM, max_rw);
+    }
+
+    if (!g) {
+        draw_text_centered(m, m->font, "No game selected.", x + 16, y + 150, w - 32, DIM);
+        return;
+    }
+    if (!m->cheat_loaded || m->cheat_vol != g->volume) {
+        draw_text_centered(m, m->font, "Loading cheats from server...", x + 16, y + 150, w - 32, ACCENT);
+        return;
+    }
+    if (m->cheat_record_count == 0) {
+        draw_text_centered(m, m->font, "No cheats or patches available for this game.", x + 16, y + 128, w - 32, WHITE);
+        char hint[160];
+        snprintf(hint, sizeof hint, "Add %08lX.json, .ips, or .bps files to the server /cheats folder",
+                 (unsigned long)g->title_id);
+        draw_text_centered(m, m->small, hint, x + 16, y + 166, w - 32, DIM);
+        draw_text_centered(m, m->small, "Then use Start -> Reload Game List to rescan.", x + 16, y + 190, w - 32, MUTED);
+        return;
+    }
+
+    uint32_t mask = get_cheat_mask(m, g->title_id);
+    int list_y = y + 48;
+    int row_h = 31;
+    int list_h = CHEAT_ROWS * row_h;
+    for (int row = 0; row < CHEAT_ROWS && m->cheat_top + row < (int)m->cheat_record_count; row++) {
+        int idx = m->cheat_top + row;
+        const cheat_record_t *r = &m->cheat_records[idx];
+        int ry = list_y + row * row_h;
+        bool sel = (idx == m->cheat_sel);
+        bool on = idx < 32 && ((mask & (1u << idx)) != 0);
+        if (sel) {
+            fill_rect(m->screen, x + 10, ry - 2, w - 28, row_h - 2, SEL_BG);
+            fill_rect(m->screen, x + 10, ry - 2, 3, row_h - 2, ACCENT);
+        } else if (row & 1) {
+            fill_rect(m->screen, x + 10, ry - 2, w - 28, row_h - 2, ROW_ALT);
+        }
+
+        draw_text(m, m->bold, on ? "[x]" : "[ ]", x + 18, ry, on ? ACCENT : MUTED, 32);
+
+        const char *tag = "";
+        SDL_Color tag_col = DIM;
+        if ((r->flags & (CHEAT_FLAG_XBE | CHEAT_FLAG_MEM)) == (CHEAT_FLAG_XBE | CHEAT_FLAG_MEM)) {
+            tag = "[XBE+MEM]";
+            tag_col = GOLD;
+        } else if (r->flags & CHEAT_FLAG_XBE) {
+            tag = "[XBE]";
+            tag_col = ACCENT;
+        } else if (r->flags & CHEAT_FLAG_MEM) {
+            tag = "[MEM]";
+            tag_col = GOLD;
+        }
+        int tag_w = text_width(m->small, tag);
+        if (tag[0]) {
+            draw_text(m, m->small, tag, x + w - 24 - tag_w, ry + 3, tag_col, tag_w + 4);
+        }
+        int name_w = w - 82 - tag_w;
+        draw_text(m, m->font, r->name, x + 52, ry + 1, sel ? WHITE : (on ? WHITE : DIM), name_w);
+    }
+    draw_scrollbar(m, x + w - 14, list_y, list_h, m->cheat_top, CHEAT_ROWS, (int)m->cheat_record_count);
+
+    int desc_y = list_y + list_h + 6;
+    fill_rect(m->screen, x + 12, desc_y, w - 24, 1, BORDER_DIM);
+    char meta[96];
+    snprintf(meta, sizeof meta, "%d enabled   •   %d / %lu   (changes apply on next launch)",
+             count_bits(mask), m->cheat_sel + 1, (unsigned long)m->cheat_record_count);
+    draw_text(m, m->small, meta, x + 16, desc_y + 6, ACCENT, w - 32);
+
+    const cheat_record_t *cur = &m->cheat_records[m->cheat_sel];
+    const char *desc = cur->description[0] ? cur->description : "No description provided.";
+    draw_wrapped(m, m->small, desc, x + 16, desc_y + 26, w - 32, y + h - 8, DIM);
 }
 
 static void render_jump_badge(menu_t *m)
@@ -1301,6 +1608,8 @@ static void render(menu_t *m)
         render_info_overlay(m);
     } else if (m->overlay == OVERLAY_OPTIONS) {
         render_options_overlay(m);
+    } else if (m->overlay == OVERLAY_CHEATS) {
+        render_cheats_overlay(m);
     } else {
         render_jump_badge(m);
     }
@@ -1512,6 +1821,26 @@ static void apply_nav_dir(menu_t *m, int dx, int dy)
         }
         return;
     }
+    if (m->overlay == OVERLAY_CHEATS) {
+        if (dy != 0 && m->cheat_record_count > 0) {
+            int n = (int)m->cheat_record_count;
+            m->cheat_sel = (m->cheat_sel + dy + n) % n;
+            if (m->cheat_sel < m->cheat_top) {
+                m->cheat_top = m->cheat_sel;
+            }
+            if (m->cheat_sel >= m->cheat_top + CHEAT_ROWS) {
+                m->cheat_top = m->cheat_sel - CHEAT_ROWS + 1;
+            }
+            int max_top = n > CHEAT_ROWS ? n - CHEAT_ROWS : 0;
+            if (m->cheat_top > max_top) {
+                m->cheat_top = max_top;
+            }
+            if (m->cheat_top < 0) {
+                m->cheat_top = 0;
+            }
+        }
+        return;
+    }
     if (!m->visible_count) {
         return;
     }
@@ -1540,12 +1869,35 @@ static void apply_nav_dir(menu_t *m, int dx, int dy)
     }
 }
 
-static bool adjust_option(menu_t *m, int dir, bool *want_dashboard, SDL_Window *window)
+static void open_cheats_overlay(menu_t *m, SDL_Window *window)
+{
+    game_record_t *g = selected_game(m);
+    if (!g) {
+        return;
+    }
+    m->overlay = OVERLAY_CHEATS;
+    m->cheat_sel = 0;
+    m->cheat_top = 0;
+    m->status[0] = 0;
+    if (!m->cheat_loaded || m->cheat_vol != g->volume) {
+        render(m);
+        SDL_UpdateWindowSurface(window);
+        load_game_cheats(m, g->volume);
+    }
+}
+
+static bool adjust_option(menu_t *m, int dir, bool is_activate, bool *want_dashboard, SDL_Window *window)
 {
     game_record_t *cur = selected_game(m);
     uint32_t keep = cur ? cur->title_id : m->last_title_id;
     char err[128];
     switch (m->option_sel) {
+    case OPT_CHEATS:
+        if (is_activate && cur) {
+            open_cheats_overlay(m, window);
+            return true;
+        }
+        return false;
     case OPT_VIEW:
         m->view = (view_mode_t)(((int)m->view + dir + VIEW_COUNT) % VIEW_COUNT);
         clamp_scroll(m);
@@ -1577,7 +1929,7 @@ static bool adjust_option(menu_t *m, int dir, bool *want_dashboard, SDL_Window *
         cycle_timeout(m, dir);
         return true;
     case OPT_RELOAD:
-        if (dir != 0) {
+        if (is_activate) {
             snprintf(m->status, sizeof m->status, "Reloading game list from %s...", m->server);
             render(m);
             SDL_UpdateWindowSurface(window);
@@ -1591,6 +1943,9 @@ static bool adjust_option(menu_t *m, int dir, bool *want_dashboard, SDL_Window *
         }
         return false;
     case OPT_RESET:
+        if (!is_activate) {
+            return false;
+        }
         m->filter = FILTER_ALL;
         m->region_filter = REG_ALL;
         m->letter_filter = 0;
@@ -1599,6 +1954,9 @@ static bool adjust_option(menu_t *m, int dir, bool *want_dashboard, SDL_Window *
         snprintf(m->status, sizeof m->status, "Filters reset");
         return true;
     case OPT_DASHBOARD:
+        if (!is_activate) {
+            return false;
+        }
         *want_dashboard = true;
         return true;
     default:
@@ -1606,8 +1964,12 @@ static bool adjust_option(menu_t *m, int dir, bool *want_dashboard, SDL_Window *
     }
 }
 
-menu_choice_t run_menu(netdisk_t *module, const char *server, uint32_t *volume, char *error, size_t error_size)
+menu_choice_t run_menu(netdisk_t *module, const char *server, uint32_t *volume, uint32_t *patch_mask, char *error,
+                       size_t error_size)
 {
+    if (patch_mask) {
+        *patch_mask = 0;
+    }
     menu_t m = {
         .module = module,
         .server = server,
@@ -1662,7 +2024,7 @@ menu_choice_t run_menu(netdisk_t *module, const char *server, uint32_t *volume, 
                 case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
                     if (m.overlay == OVERLAY_OPTIONS) {
                         bool dash = false;
-                        if (adjust_option(&m, -1, &dash, window)) {
+                        if (adjust_option(&m, -1, false, &dash, window)) {
                             dirty = true;
                         }
                     } else {
@@ -1672,7 +2034,7 @@ menu_choice_t run_menu(netdisk_t *module, const char *server, uint32_t *volume, 
                 case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
                     if (m.overlay == OVERLAY_OPTIONS) {
                         bool dash = false;
-                        if (adjust_option(&m, 1, &dash, window)) {
+                        if (adjust_option(&m, 1, false, &dash, window)) {
                             dirty = true;
                         }
                     } else {
@@ -1692,18 +2054,42 @@ menu_choice_t run_menu(netdisk_t *module, const char *server, uint32_t *volume, 
                         dirty = true;
                     } else if (m.overlay == OVERLAY_OPTIONS) {
                         bool dash = false;
-                        adjust_option(&m, 1, &dash, window);
+                        adjust_option(&m, 1, true, &dash, window);
                         if (dash) {
                             choice = MENU_DASHBOARD;
                             done = true;
                         }
                         dirty = true;
+                    } else if (m.overlay == OVERLAY_CHEATS) {
+                        game_record_t *g = selected_game(&m);
+                        if (g && m.cheat_loaded && m.cheat_sel >= 0 && m.cheat_sel < (int)m.cheat_record_count &&
+                            m.cheat_sel < 32) {
+                            uint32_t mask = get_cheat_mask(&m, g->title_id);
+                            mask ^= (1u << m.cheat_sel);
+                            set_cheat_mask(&m, g->title_id, mask);
+                            save_state(&m);
+                            m.status[0] = 0;
+                            dirty = true;
+                        }
                     } else {
                         game_record_t *g = selected_game(&m);
                         if (g) {
+                            uint32_t mask = get_cheat_mask(&m, g->title_id);
                             record_recent(&m, g->title_id);
                             save_state(&m);
                             *volume = g->volume;
+                            if (patch_mask) {
+                                *patch_mask = mask;
+                            }
+                            if (mask) {
+                                snprintf(m.status, sizeof m.status, "Applying cheats for %s...", g->title);
+                                m.overlay = OVERLAY_NONE;
+                                render(&m);
+                                SDL_UpdateWindowSurface(window);
+                                stage_memory_cheats(&m, g, mask);
+                            } else {
+                                m.module->cheat_count = 0;
+                            }
                             snprintf(m.status, sizeof m.status, "Loading %s...", g->title);
                             m.overlay = OVERLAY_NONE;
                             render(&m);
@@ -1720,7 +2106,10 @@ menu_choice_t run_menu(netdisk_t *module, const char *server, uint32_t *volume, 
                     }
                     break;
                 case SDL_CONTROLLER_BUTTON_Y:
-                    if (m.overlay == OVERLAY_NONE && m.catalog_ok) {
+                    if (m.overlay == OVERLAY_INFO && m.catalog_ok) {
+                        open_cheats_overlay(&m, window);
+                        dirty = true;
+                    } else if (m.overlay == OVERLAY_NONE && m.catalog_ok) {
                         m.view = (view_mode_t)(((int)m.view + 1) % VIEW_COUNT);
                         clamp_scroll(&m);
                         save_state(&m);
@@ -1730,7 +2119,15 @@ menu_choice_t run_menu(netdisk_t *module, const char *server, uint32_t *volume, 
                     }
                     break;
                 case SDL_CONTROLLER_BUTTON_X:
-                    if (m.catalog_ok && m.overlay != OVERLAY_OPTIONS) {
+                    if (m.catalog_ok && m.overlay == OVERLAY_CHEATS) {
+                        game_record_t *g = selected_game(&m);
+                        if (g) {
+                            set_cheat_mask(&m, g->title_id, 0);
+                            save_state(&m);
+                            snprintf(m.status, sizeof m.status, "Cleared cheats for %s", g->title);
+                            dirty = true;
+                        }
+                    } else if (m.catalog_ok && m.overlay != OVERLAY_OPTIONS) {
                         game_record_t *g = selected_game(&m);
                         if (g) {
                             uint32_t id = g->title_id;
@@ -1863,7 +2260,7 @@ menu_choice_t run_menu(netdisk_t *module, const char *server, uint32_t *volume, 
             if (held_dx || held_dy) {
                 if (m.overlay == OVERLAY_OPTIONS && held_dx != 0) {
                     bool dash = false;
-                    adjust_option(&m, held_dx, &dash, window);
+                    adjust_option(&m, held_dx, false, &dash, window);
                 } else {
                     apply_nav_dir(&m, held_dx, held_dy);
                 }
@@ -1874,7 +2271,7 @@ menu_choice_t run_menu(netdisk_t *module, const char *server, uint32_t *volume, 
         } else if ((held_dx || held_dy) && SDL_TICKS_PASSED(now, next_repeat)) {
             if (m.overlay == OVERLAY_OPTIONS && held_dx != 0) {
                 bool dash = false;
-                adjust_option(&m, held_dx, &dash, window);
+                adjust_option(&m, held_dx, false, &dash, window);
                 next_repeat = now + 180;
             } else {
                 apply_nav_dir(&m, held_dx, held_dy);
@@ -1915,5 +2312,6 @@ menu_choice_t run_menu(netdisk_t *module, const char *server, uint32_t *volume, 
     SDL_DestroyWindow(window);
     TTF_Quit();
     SDL_Quit();
+    usbh_core_deinit();
     return choice;
 }

@@ -65,10 +65,44 @@ Picker controls:
 - **A**: launch game
 - **Y**: cycle view (`List` → `Grid` → `Carousel` → `Compact`)
 - **X**: toggle Favorite
-- **White**: full Game Info modal (scrollable summary, serial, title ID, filename)
+- **White**: full Game Info modal (scrollable summary, serial, title ID, filename; press **Y** here for Cheats & Patches)
 - **Black**: cycle list filter (`All` → `Favorites` → `Recent`)
-- **Start**: Options menu (view, sort by title/date/region/genre/size, region & letter filters, read timeout, live reload, reset filters)
+- **Start**: Options menu (game cheats/patches, view, sort by title/date/region/genre/size, region & letter filters, read timeout, live reload, reset filters)
 - **Back**: close overlay or return to the dashboard
+
+## Cheats and patches
+
+XND supports per-game static XBE patches (served in RAM without modifying your `.iso`/`.zar` images on disk) and live kernel memory cheats (applied every 50 ms from `netdisk`'s worker thread via `MmMapIoSpace`).
+
+Point `CHEATS_DIR` in `.env` (or `--cheats <dir>` on `host/nlserve.py`) to a folder of cheat/patch files organized by 8-character hex Title ID (shown in the Game Info and Cheats modals):
+
+- Standalone `.ips` or `.bps` patches for `default.xbe`: `<TitleID> - <Name>.ips` (or placed inside `<cheats>/<TitleID>/<Name>.ips`).
+- JSON cheat packs (`<TitleID>.json` or `<cheats>/<TitleID>/cheats.json`) supporting both static `xbe_patches` (`ips`, `bps`, `offset`/`bytes`, `find`/`replace`) and live `memory` ops (`write8`, `write16`, `write32`, `if_eq32`, `if_ne32`, `if_lt32`, `if_gt32`, `ptr_load`, `ptr_write8`, `ptr_write16`, `ptr_write32`):
+
+```json
+{
+  "title_id": "53450036",
+  "cheats": [
+    {
+      "name": "Widescreen Patch",
+      "description": "16:9 aspect ratio patch for default.xbe",
+      "xbe_patches": [
+        { "find": "39 8E E3 3F", "replace": "AB AA AA 3F" }
+      ]
+    },
+    {
+      "name": "Freeze Timer",
+      "description": "Keeps the stage timer locked at 99",
+      "memory": [
+        { "op": "if_eq32", "addr": "0x00010000", "value": "0x48454258" },
+        { "op": "write32", "addr": "0x002A1234", "value": "99" }
+      ]
+    }
+  ]
+}
+```
+
+On the console, press **Start → Game Cheats / Patches** (or **White → Y** from Game Info) to toggle cheats with **A** or clear them with **X**. Selections are saved per Title ID in `xnd_state.txt` and apply automatically on the next launch. Adding new cheat files on the server is picked up via **Start → Reload Game List**.
 
 Deploy the two DejaVu font files from `build/netlaunch` next to `default.xbe`.
 

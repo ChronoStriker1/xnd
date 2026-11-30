@@ -143,6 +143,20 @@ class UdpTest(unittest.TestCase):
             self.assertIn(nlserve.CATALOG_VOLUME, volumes)
             self.assertFalse(refresh(volumes))
 
+    def test_set_patch_op(self):
+        orig = nlserve.BytesImage(b"AAAA")
+        patched = nlserve.BytesImage(b"BBBB")
+        volumes = {0: orig}
+        def handler(vols, vol, mask):
+            vols[vol] = patched if mask else orig
+            return vols[vol]
+        r1 = nlserve.udp_replies(volumes, self.request(nlserve.OP_SET_PATCH, 1, 16, 1, 0), handler)
+        self.assertEqual(struct.unpack_from("<4sIiII", r1[0])[2], nlserve.OK)
+        self.assertEqual(volumes[0].read(0, 4), b"BBBB")
+        r2 = nlserve.udp_replies(volumes, self.request(nlserve.OP_SET_PATCH, 2, 16, 0, 0), handler)
+        self.assertEqual(struct.unpack_from("<4sIiII", r2[0])[2], nlserve.OK)
+        self.assertEqual(volumes[0].read(0, 4), b"AAAA")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,12 +15,15 @@ services:
     volumes:
       - ${LIBRARY_1:?set LIBRARY_1 in .env}:/library/1:ro
       - ${LIBRARY_2:-./empty-library}:/library/2:ro
+      - ${CHEATS_DIR:-./empty-library}:/cheats:ro
       - ${CACHE_DIR:-./cache}:/cache
     command:
       - --library
       - /library/1
       - --library
       - /library/2
+      - --cheats
+      - /cheats
       - --metadata-cache
       - /cache/metadata
       - --trace

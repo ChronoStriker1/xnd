@@ -18,6 +18,7 @@ UDP_MAGIC = b"NLU2"
 UDP_REQUEST = struct.Struct("<4sIIIQI")
 CATALOG_VOLUME = 0xFFFFFFFF
 COVER_VOLUME = 0x80000000
+CHEATS_VOLUME = 0x40000000
 UDP_HEADER = struct.Struct("<4sIiII")
 UDP_MAX_READ = 32768
 UDP_CHUNK = 1024
@@ -25,7 +26,7 @@ REQUEST = struct.Struct("<4sIIIQ")
 RESPONSE = struct.Struct("<4sIiI")
 INFO_PAYLOAD = struct.Struct("<QII")
 
-OP_INFO, OP_READ, OP_LOG = 1, 2, 3
+OP_INFO, OP_READ, OP_LOG, OP_SET_PATCH = 1, 2, 3, 4
 OK, BAD_REQUEST, OUT_OF_RANGE, IO_ERROR = 0, 1, 2, 3
 MAX_READ = 65536
 MAX_LOG = 4096
@@ -97,12 +98,15 @@ def single_volume(image):
     return {0: image}
 
 
-def library_volumes(games, catalog_bytes):
+def library_volumes(games, catalog_bytes, cheats_by_title=None):
+    import cheats
     volumes = {CATALOG_VOLUME: BytesImage(catalog_bytes)}
     for index, game in enumerate(games):
         volumes[index] = game.disc
         if game.cover:
             volumes[COVER_VOLUME | index] = BytesImage(game.cover)
+        entries = (cheats_by_title or {}).get(getattr(game, "title_id", 0), ())
+        volumes[CHEATS_VOLUME | index] = BytesImage(cheats.serialize_cheats(entries))
     return volumes
 
 
@@ -176,13 +180,27 @@ class Handler(socketserver.BaseRequestHandler):
             server.log({"event": "disconnect", "peer": peer, **stats})
 
 
-def udp_replies(volumes, data):
+def udp_replies(volumes, data, patch_handler=None):
     """Return the datagrams answering one NLU2 request, or None to ignore it."""
     if len(data) != UDP_REQUEST.size:
         return None
     magic, op, request_id, length, offset, volume = UDP_REQUEST.unpack(data)
     if magic != UDP_MAGIC:
         return None
+    if op == OP_SET_PATCH:
+        if patch_handler is None:
+            image = volumes.get(volume)
+            if image is None or offset != 0:
+                return [UDP_HEADER.pack(UDP_MAGIC, request_id, BAD_REQUEST, 0, length)]
+        else:
+            try:
+                image = patch_handler(volumes, volume, offset & 0xFFFFFFFF)
+            except (ValueError, OSError):
+                return [UDP_HEADER.pack(UDP_MAGIC, request_id, BAD_REQUEST, 0, length)]
+            if image is None:
+                return [UDP_HEADER.pack(UDP_MAGIC, request_id, BAD_REQUEST, 0, length)]
+        body = INFO_PAYLOAD.pack(image.size, image.kind, image.crc32)
+        return [UDP_HEADER.pack(UDP_MAGIC, request_id, OK, 0, len(body)) + body]
     image = volumes.get(volume)
     if image is None:
         return [UDP_HEADER.pack(UDP_MAGIC, request_id, BAD_REQUEST, 0, length)]
@@ -201,7 +219,7 @@ def udp_replies(volumes, data):
             for at in range(0, length, UDP_CHUNK)]
 
 
-def serve_udp(sock, volumes, log, trace, refresh=None):
+def serve_udp(sock, volumes, log, trace, refresh=None, patch_handler=None):
     while True:
         data, peer = sock.recvfrom(2048)
         if len(data) > UDP_REQUEST.size and data[:4] == UDP_MAGIC and UDP_REQUEST.unpack_from(data)[1] == OP_LOG:
@@ -213,7 +231,7 @@ def serve_udp(sock, volumes, log, trace, refresh=None):
             _, op, _, _, _, volume = UDP_REQUEST.unpack(data)
             if op == OP_INFO and volume == CATALOG_VOLUME:
                 refresh(volumes)
-        replies = udp_replies(volumes, data)
+        replies = udp_replies(volumes, data, patch_handler)
         if replies is None:
             log({"event": "udp-ignored", "peer": peer[0], "bytes": len(data)})
             continue
@@ -259,7 +277,7 @@ def igdb_credentials(path):
     return (client_id, secret) if client_id and secret else None
 
 
-def library_signature(folders, image_files_fn):
+def library_signature(folders, image_files_fn, cheat_folders=()):
     sig = []
     for path in image_files_fn(folders):
         try:
@@ -267,25 +285,122 @@ def library_signature(folders, image_files_fn):
         except OSError:
             continue
         sig.append((str(path), st.st_mtime_ns, st.st_size))
+    for root in cheat_folders:
+        root = Path(root)
+        if not root.is_dir():
+            continue
+        for path in sorted(root.rglob("*")):
+            if path.is_file() and path.suffix.lower() in (".json", ".ips", ".bps"):
+                try:
+                    st = path.stat()
+                except OSError:
+                    continue
+                sig.append(("cheat", str(path), st.st_mtime_ns, st.st_size))
     return sig
 
 
-def make_library_refresher(folders, metadata, log, initial_sig):
+def make_library_controllers(folders, metadata, log, cheat_folders=(), min_refresh_interval=0.0):
+    import cheats
     import library
-    state = {"sig": initial_sig}
+
+    state = {
+        "sig": None,
+        "base_discs": {},
+        "game_cheats": {},
+        "patch_cache": {},
+        "last_check": 0.0,
+    }
+
+    def load_into(volumes):
+        games = library.scan(folders, metadata, log)
+        by_title = cheats.scan_cheats(cheat_folders, log) if cheat_folders else {}
+        new_vols = library_volumes(games, library.catalog(games), by_title)
+        stale = [k for k in list(volumes.keys()) if k not in new_vols]
+        volumes.update(new_vols)
+        for k in stale:
+            volumes.pop(k, None)
+        state["base_discs"] = {i: g.disc for i, g in enumerate(games)}
+        state["game_cheats"] = {i: by_title.get(g.title_id, []) for i, g in enumerate(games)}
+        state["patch_cache"] = {}
+        state["sig"] = library_signature(folders, library.image_files, cheat_folders)
+        state["last_check"] = time.monotonic()
+        return games
 
     def refresh(volumes):
-        sig = library_signature(folders, library.image_files)
+        now = time.monotonic()
+        if min_refresh_interval and now - state["last_check"] < min_refresh_interval:
+            return False
+        sig = library_signature(folders, library.image_files, cheat_folders)
+        state["last_check"] = time.monotonic()
         if sig == state["sig"]:
             return False
-        games = library.scan(folders, metadata, log)
-        volumes.clear()
-        volumes.update(library_volumes(games, library.catalog(games)))
-        state["sig"] = sig
+        games = load_into(volumes)
         log({"event": "library-reloaded", "games": len(games)})
         return True
 
-    return refresh
+    def patch_handler(volumes, volume, mask):
+        base = state["base_discs"].get(volume)
+        if base is None:
+            return None
+        if mask == 0:
+            volumes[volume] = base
+            log({"event": "patch-applied", "volume": volume, "mask": "00000000"})
+            return base
+        key = (volume, mask)
+        disc = state["patch_cache"].get(key)
+        if disc is None:
+            entries = state["game_cheats"].get(volume, [])
+            disc = cheats.build_patched_disc(base, entries, mask)
+            state["patch_cache"][key] = disc
+        volumes[volume] = disc
+        log({"event": "patch-applied", "volume": volume, "mask": f"{mask:08x}",
+             "patched": disc is not base})
+        return disc
+
+    return load_into, refresh, patch_handler
+
+
+def make_async_refresher(refresh, log=None):
+    """Wrap refresh(volumes) so UDP requests never block while scanning slow storage."""
+    lock = threading.Lock()
+    running = [False]
+
+    def trigger(volumes):
+        with lock:
+            if running[0]:
+                return False
+            running[0] = True
+
+        def worker():
+            try:
+                refresh(volumes)
+            except Exception as err:
+                if log:
+                    log({"event": "library-reload-error", "error": str(err)})
+            finally:
+                with lock:
+                    running[0] = False
+
+        threading.Thread(target=worker, daemon=True).start()
+        return False
+
+    return trigger
+
+
+def make_library_refresher(folders, metadata, log, initial_sig):
+    _, refresh, _ = make_library_controllers(folders, metadata, log)
+    # Seed initial signature so first call with unchanged folder returns False.
+    import library
+    state = {"sig": initial_sig}
+
+    def wrapped(volumes):
+        sig = library_signature(folders, library.image_files)
+        if sig == state["sig"]:
+            return False
+        state["sig"] = sig
+        return refresh(volumes)
+
+    return wrapped
 
 
 def main(argv=None):
@@ -295,6 +410,8 @@ def main(argv=None):
     source.add_argument("--pattern", type=int, metavar="BYTES", help="serve the test pattern as volume 0")
     source.add_argument("--library", type=Path, action="append",
                         help="serve every image under this folder (repeatable), with a game catalog")
+    parser.add_argument("--cheats", type=Path, action="append", default=[],
+                        help="folder of per-game .json/.ips/.bps cheats and XBE patches (repeatable)")
     parser.add_argument("--bind", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=37100)
     parser.add_argument("--log", type=Path, help="also append JSON lines to this file")
@@ -307,15 +424,17 @@ def main(argv=None):
 
     with Server((args.bind, args.port), None, args.log, args.trace) as server:
         refresh = None
+        patch_handler = None
         if args.library:
             import library
             metadata = library.Metadata(args.metadata_cache or library.default_cache_dir(),
                                         igdb_credentials(args.igdb_credentials), args.offline)
-            sig = library_signature(args.library, library.image_files)
-            games = library.scan(args.library, metadata, server.log)
-            volumes = library_volumes(games, library.catalog(games))
+            load_into, sync_refresh, patch_handler = make_library_controllers(
+                args.library, metadata, server.log, args.cheats, min_refresh_interval=10.0)
+            refresh = make_async_refresher(sync_refresh, server.log)
+            volumes = {}
+            games = load_into(volumes)
             server.image = volumes.get(0) or BytesImage(b"")
-            refresh = make_library_refresher(args.library, metadata, server.log, sig)
             summary = {"games": len(games)}
         else:
             server.image = FileImage(args.image) if args.image else PatternImage(args.pattern)
@@ -324,7 +443,11 @@ def main(argv=None):
         udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         udp.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)
         udp.bind((args.bind, args.port))
-        threading.Thread(target=serve_udp, args=(udp, volumes, server.log, args.trace, refresh), daemon=True).start()
+        threading.Thread(
+            target=serve_udp,
+            args=(udp, volumes, server.log, args.trace, refresh, patch_handler),
+            daemon=True,
+        ).start()
         server.log({"event": "listening", "port": server.server_address[1], **summary})
         try:
             server.serve_forever()

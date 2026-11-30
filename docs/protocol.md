@@ -59,13 +59,14 @@ An image whose size is not a multiple of 2048 ends with a truncated sector.
 
 ## NLU2 over UDP
 
-The resident network disk uses NLU2. It runs on the same port as NLR1, over UDP, because the resident driver has no TCP stack. Each request is one datagram of 28 bytes: the NLR1 request layout with magic `NLU2`, followed by a 4-byte volume number. Only `INFO` and `READ` exist, and a `READ` asks for 1 to 32768 bytes. A `LOG` datagram carries trace text after the 28-byte header and gets no reply.
+The resident network disk uses NLU2. It runs on the same port as NLR1, over UDP, because the resident driver has no TCP stack. Each request is one datagram of 28 bytes: the NLR1 request layout with magic `NLU2`, followed by a 4-byte volume number. `INFO` (1), `READ` (2, 1 to 32768 bytes), `LOG` (3, carries trace text after the 28-byte header with no reply), and `SET_PATCH` (4, selects a 32-bit cheat/patch bitmask in the `offset` field for `volume` and returns the 16-byte `INFO` payload) are supported.
 
 | Volume | Contents |
 |---|---|
 | 0 to N-1 | game partition of each image in the library, sorted by file name; with `--image` or `--pattern`, volume 0 is that image |
-| `0xFFFFFFFF` | the game catalog |
+| `0xFFFFFFFF` | the game catalog (`NLC1`) |
 | `0x80000000` + n | cover of game n, if it has one |
+| `0x40000000` + n | binary cheats/patches catalog (`XCH1`) for game n |
 
 Each reply datagram starts with a 20-byte header:
 
@@ -103,3 +104,7 @@ The catalog volume starts with a 16-byte header: magic `NLC1`, game count (4 byt
 | 1024 | summary |
 
 Text fields are UTF-8, zero-padded, and never split a character. A cover is 192 x 272 pixels of 32-bit BGRA, top row first.
+
+## Cheats catalog (`XCH1`)
+
+Volume `0x40000000 | n` serves the cheats and patches available for game `n`. It begins with a 16-byte header: magic `XCH1`, cheat count (4 bytes, up to 32), record size (4 bytes, 256), and total memory-op count (4 bytes). `count` 256-byte cheat records follow (`uint32 flags` where bit 0 = static XBE patch and bit 1 = live memory cheat, `uint16 mem_op_offset`, `uint16 mem_op_count`, `char name[64]`, `char description[184]`), followed by `op_count` 16-byte memory ops (`uint8 op`, 3 pad bytes, `uint32 addr`, `uint32 value`, `uint32 extra`). Before launching a game, the launcher stages enabled memory ops into `netdisk_t` and sends `NLU2_OP_SET_PATCH` with the enabled 32-bit bitmask in `offset` so the server overlays any static `default.xbe` patches in RAM without modifying the underlying image.
