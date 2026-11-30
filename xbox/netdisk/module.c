@@ -7,8 +7,11 @@
 
 #include "netdisk.h"
 
-#define NIC_BASE 0xFEF00000u
-#define REG(offset) (*(volatile uint32_t *)(NIC_BASE + (offset)))
+#define NIC_PHYS_BASE 0xFEF00000u
+static volatile uint8_t *g_real_nic;
+static uint32_t g_real_nic_saved_pte;
+static uint32_t g_vnic_pt[1024] __attribute__((aligned(4096)));
+#define REG(offset) (*(volatile uint32_t *)(g_real_nic + (offset)))
 
 enum {
     NvRegIrqStatus = 0x000,
@@ -306,8 +309,54 @@ static void nic_stop(void)
     REG(NvRegTxRxControl) = 0;
 }
 
+static bool ensure_real_nic_map(void)
+{
+    if (g_real_nic) {
+        return true;
+    }
+    // Xbox's MmMapIoSpace returns an identity address for >= 0xFD000000, which
+    // would collide with the 0xFEF00000 page we trap. Allocate a fresh 4 KiB
+    // system PTE by mapping a RAM page, then retarget that PTE to NIC_PHYS_BASE.
+    uint32_t dummy_phys = MmGetPhysicalAddress(g_vnic_pt) & ~0xFFFu;
+    uint32_t va = (uint32_t)MmMapIoSpace(dummy_phys, 0x1000u, PAGE_READWRITE | PAGE_NOCACHE);
+    if (!va) {
+        return false;
+    }
+    volatile uint32_t *pde_ptr = (volatile uint32_t *)(0xC0300000u + (va >> 22) * 4u);
+    if ((*pde_ptr & 1u) && !(*pde_ptr & 0x80u) && (va & ~0xFFFu) != NIC_PHYS_BASE) {
+        volatile uint32_t *pte_ptr = (volatile uint32_t *)(0xC0000000u + (va >> 12) * 4u);
+        g_real_nic_saved_pte = *pte_ptr;
+        *pte_ptr = NIC_PHYS_BASE | 0x01Bu; // Present | RW | PWT | PCD
+        __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory");
+        g_real_nic = (volatile uint8_t *)va;
+        return true;
+    }
+    MmUnmapIoSpace((PVOID)va, 0x1000u);
+    g_real_nic = (volatile uint8_t *)MmMapIoSpace(NIC_PHYS_BASE, 0x1000u, PAGE_READWRITE | PAGE_NOCACHE);
+    return g_real_nic != NULL;
+}
+
+static void unmap_real_nic(void)
+{
+    if (!g_real_nic) {
+        return;
+    }
+    uint32_t va = (uint32_t)g_real_nic;
+    if (g_real_nic_saved_pte) {
+        volatile uint32_t *pte_ptr = (volatile uint32_t *)(0xC0000000u + (va >> 12) * 4u);
+        *pte_ptr = g_real_nic_saved_pte;
+        __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory");
+        g_real_nic_saved_pte = 0;
+    }
+    MmUnmapIoSpace((PVOID)va, 0x1000u);
+    g_real_nic = NULL;
+}
+
 static bool nic_is_ours(void)
 {
+    if (!g_real_nic) {
+        return false;
+    }
     return REG(NvRegRxRingPhysAddr) == MmGetPhysicalAddress((PVOID)g_rx_ring) &&
            REG(NvRegTxRingPhysAddr) == MmGetPhysicalAddress((PVOID)g_tx_ring) &&
            (REG(NvRegReceiverControl) & NVREG_RCVCTL_START) && REG(NvRegIrqMask) == 0;
@@ -324,6 +373,9 @@ static void rx_give(uint32_t index)
 
 static bool nic_init(void)
 {
+    if (!ensure_real_nic_map()) {
+        return false;
+    }
     bool phy = g_phy_allowed || !(g_link & XNET_ETHERNET_LINK_ACTIVE);
     REG(NvRegIrqMask) = 0;
     REG(NvRegMIIMask) = 0;
@@ -622,9 +674,18 @@ static DWORD NTAPI hook_phy_get_link_state(BOOLEAN update)
     return 0;
 }
 
+#include "vnic.h"
+
 static void hook_title_compat(bool enable)
 {
     patch_kernel_init_section(enable);
+    if (enable) {
+        if (ensure_real_nic_map()) {
+            vnic_trap_enable(true);
+        }
+    } else {
+        vnic_trap_enable(false);
+    }
     if (enable == g_hooked) {
         return;
     }
@@ -976,6 +1037,21 @@ static void process_read(PIRP irp)
         }
         trace("read: status", (uint32_t)status);
     }
+    if (g_boot_reads == 1) {
+        trace("vnic: real_nic", (uint32_t)g_real_nic);
+        trace("vnic: rc", g_vnic_enable_rc);
+        trace("vnic: pde", g_vnic_saved_pde);
+        trace("vnic: pt_phys", g_vnic_pt_phys);
+        trace("vnic: orig_pf", g_vnic_orig_pf);
+    }
+    if (g_vnic_traps && g_vnic_traps != g_vnic_last_traps_logged) {
+        g_vnic_last_traps_logged = g_vnic_traps;
+        trace("vnic: traps", g_vnic_traps);
+        if (g_vnic_unknown_ops) {
+            trace("vnic: unknown op", g_vnic_last_unknown_op);
+            trace("vnic: unknown eip", g_vnic_last_unknown_eip);
+        }
+    }
     unlock();
     complete(irp, status, NT_SUCCESS(status) ? length : 0);
 }
@@ -1255,6 +1331,10 @@ static void apply_cheats(void)
 void __cdecl netdisk_boot(void)
 {
     netdisk.stats.boots++;
+    g_real_nic = NULL;
+    g_real_nic_saved_pte = 0;
+    g_vnic_active = false;
+    g_vnic_orig_pf = 0;
     g_cheat_active = false;
     g_cheat_logged = false;
     hook_title_compat(false);
@@ -1277,6 +1357,9 @@ void __cdecl netdisk_boot(void)
     g_debug_budget = 0;
     g_boot_reads = 0;
     trace("boot: device", (uint32_t)netdisk.stats.last_status);
+    trace("boot: real_nic", (uint32_t)g_real_nic);
+    trace("boot: vnic active", g_vnic_active ? 1u : 0u);
+    trace("boot: vnic pde", g_vnic_saved_pde);
     trace("boot: rx head flags", g_rx_ring[g_rx_head].flags);
     trace("boot: nic ours", nic_is_ours());
 }
@@ -1327,6 +1410,7 @@ static int32_t nd_uninstall(void)
     netdisk.cheat_count = 0;
     hook_title_compat(false);
     release_nic();
+    unmap_real_nic();
     if (g_device) {
         IoDeleteDevice(g_device);
         g_device = NULL;
