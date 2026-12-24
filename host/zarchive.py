@@ -5,6 +5,7 @@ from compression import zstd
 from dataclasses import dataclass, field
 import hashlib
 import struct
+import threading
 
 BLOCK = 64 * 1024
 RECORD_ENTRIES = 16
@@ -50,6 +51,7 @@ class ZArchiveReader:
         self.entries = self._read(tree_off, tree_size)
         self.cache = OrderedDict()
         self.cache_blocks = cache_blocks
+        self.lock = threading.Lock()
         self.root = self._node(0)
 
     def _read(self, offset, length):
@@ -98,7 +100,9 @@ class ZArchiveReader:
         while length:
             block, within = divmod(offset, BLOCK)
             n = min(length, BLOCK - within)
-            parts.append(self._block(block)[within:within + n])
+            with self.lock:
+                data = self._block(block)
+            parts.append(data[within:within + n])
             offset += n
             length -= n
         return b"".join(parts)

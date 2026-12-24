@@ -803,8 +803,8 @@ def scan(folders, metadata, log=print, previous=None):
         else:
             try:
                 probed = probe_image(path)
-            except (OSError, ValueError, struct.error, UnicodeDecodeError) as error:
-                log({"event": "image-skipped", "file": path.name, "error": str(error)})
+            except Exception as error:
+                log({"event": "image-skipped", "file": path.name, "error": str(error) or type(error).__name__})
                 continue
             if probed is None:
                 log({"event": "image-skipped", "file": path.name, "error": "no XDVDFS game partition"})

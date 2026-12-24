@@ -1,8 +1,10 @@
 import hashlib
+import random
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -76,6 +78,47 @@ class ZArchiveTest(unittest.TestCase):
             self.assertEqual(reader.read(0, len(data)), data)
             for at in (16 * zarchive.BLOCK, 32 * zarchive.BLOCK):
                 self.assertEqual(reader.read(at - 3, 9), data[at - 3:at + 6])
+
+    def test_concurrent_reads(self):
+        data = random.Random(1).randbytes(64 * zarchive.BLOCK)
+        wrong = []
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "out.zar"
+            writer = zarchive.ZArchiveWriter(path)
+            writer.add_file("a.bin", [data])
+            writer.close()
+            reader = zarchive.ZArchiveReader(path, cache_blocks=2)
+
+            def work(step):
+                for i in range(1500):
+                    at = i * step % 64 * zarchive.BLOCK
+                    try:
+                        if reader.read(at, 512) != data[at:at + 512]:
+                            wrong.append(at)
+                    except Exception as error:
+                        wrong.append(error)
+
+            interval = sys.getswitchinterval()
+            sys.setswitchinterval(1e-5)
+            try:
+                threads = [threading.Thread(target=work, args=(step,)) for step in (1, 3, 5, 7)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+            finally:
+                sys.setswitchinterval(interval)
+        self.assertEqual(wrong, [])
+
+    def test_scan_skips_a_corrupt_archive(self):
+        good = FIXTURE.read_bytes()
+        footer = list(zarchive.FOOTER.unpack(good[-zarchive.FOOTER.size:]))
+        footer[5] = 0
+        events = []
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "bad.zar").write_bytes(good[:-zarchive.FOOTER.size] + zarchive.FOOTER.pack(*footer))
+            self.assertEqual(library.scan([folder], None, events.append), [])
+        self.assertEqual([(e["event"], e["file"]) for e in events], [("image-skipped", "bad.zar")])
 
     def test_rejects_corrupt_tables(self):
         good = FIXTURE.read_bytes()
