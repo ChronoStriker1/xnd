@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import xdvdfs  # noqa: E402
 import zar_convert  # noqa: E402
 from test_library import fake_xiso  # noqa: E402
+from zar_fixture import content  # noqa: E402
 
 
 def lookup(read, path):
@@ -155,6 +156,42 @@ class ConvertTest(unittest.TestCase):
             archive = Path(folder) / "game.zar"
             zar_convert.convert(image, archive, log=lambda *_: None)
             self.assertEqual(zar_convert.verify(image, archive), 1)
+
+    def test_verify_catches_every_difference(self):
+        big = bytearray(content("data/big.bin", 2500000))
+        original = [("default.xbe", b"XBEH"), ("data/big.bin", bytes(big)), ("data/c.bin", b"abc")]
+        big[2499999] ^= 1
+        cases = {
+            "DATA/BIG.BIN differs": [("default.xbe", b"XBEH"), ("data/big.bin", bytes(big)), ("data/c.bin", b"abc")],
+            "DATA/C.BIN differs": [("default.xbe", b"XBEH"), original[1], ("data/c.bin", b"abcd")],
+            "file lists differ: ['DATA/C.BIN']": original[:2],
+            "file lists differ: ['DATA/D.BIN']": original + [("data/d.bin", b"")],
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            image, other = Path(folder) / "game.iso", Path(folder) / "other.iso"
+            archive = Path(folder) / "other.zar"
+            image.write_bytes(disc_image(original))
+            zar_convert.convert(image, archive, log=lambda *_: None)
+            self.assertEqual(zar_convert.verify(image, archive), 3)
+            for message, files in cases.items():
+                with self.subTest(message):
+                    other.write_bytes(disc_image(files))
+                    zar_convert.convert(other, archive, log=lambda *_: None)
+                    with self.assertRaises(ValueError) as caught:
+                        zar_convert.verify(image, archive)
+                    self.assertEqual(str(caught.exception), message)
+
+    def test_verify_catches_one_flipped_bit_in_the_archive(self):
+        with tempfile.TemporaryDirectory() as folder:
+            image, archive = Path(folder) / "game.iso", Path(folder) / "game.zar"
+            image.write_bytes(disc_image([("noise.bin", content("noise.bin", 300000))]))
+            zar_convert.convert(image, archive, log=lambda *_: None)
+            data = bytearray(archive.read_bytes())
+            data[150000] ^= 1
+            archive.write_bytes(data)
+            with self.assertRaises(ValueError) as caught:
+                zar_convert.verify(image, archive)
+            self.assertEqual(str(caught.exception), "NOISE.BIN differs")
 
     def test_convert_keeps_empty_directories(self):
         source = xdvdfs.VirtualDisc([("default.xbe", 5, 0), ("media/a.txt", 3, 5)],

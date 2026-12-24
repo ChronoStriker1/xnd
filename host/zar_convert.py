@@ -5,7 +5,6 @@ usage: zar_convert.py convert IMAGE [OUTPUT.zar]
 """
 
 import contextlib
-import hashlib
 import os
 from pathlib import Path
 import sys
@@ -78,13 +77,6 @@ def virtual_disc(reader):
     return xdvdfs.VirtualDisc(files, reader.read, directories=dirs)
 
 
-def digest(read, start, size):
-    h = hashlib.sha256()
-    for at in range(0, size, CHUNK):
-        h.update(read(start + at, min(CHUNK, size - at)))
-    return h.hexdigest()
-
-
 def verify(image, archive):
     """Compare every file in the image with the same file read back through the virtual disc."""
     handle, offset, entries = image_entries(image)
@@ -96,8 +88,10 @@ def verify(image, archive):
     read_image = image_reader(handle, offset)
     for path, (sector, size) in original.items():
         new_sector, new_size = rebuilt[path]
-        if size != new_size or digest(read_image, sector * xdvdfs.SECTOR, size) != digest(
-                disc.read, new_sector * xdvdfs.SECTOR, size):
+        start, new_start = sector * xdvdfs.SECTOR, new_sector * xdvdfs.SECTOR
+        if size != new_size or any(
+                read_image(start + at, min(CHUNK, size - at)) != disc.read(new_start + at, min(CHUNK, size - at))
+                for at in range(0, size, CHUNK)):
             raise ValueError(f"{path} differs")
     handle.close()
     return len(original)
