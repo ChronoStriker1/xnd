@@ -12,6 +12,7 @@ import struct
 import sys
 import threading
 import time
+import traceback
 import zlib
 
 MAGIC = b"NLR1"
@@ -237,8 +238,8 @@ def handle_request(image, op, length, offset, payload):
             return OUT_OF_RANGE, b"", None
         try:
             return OK, image.read(offset, length), None
-        except (OSError, ValueError):
-            return IO_ERROR, b"", None
+        except Exception as error:
+            return IO_ERROR, b"", repr(error)
     if op == OP_LOG:
         if offset or not 0 < length <= MAX_LOG:
             return BAD_REQUEST, b"", None
@@ -282,7 +283,7 @@ class Handler(socketserver.BaseRequestHandler):
                 if status != OK:
                     stats["errors"] += 1
                     server.log({"event": "error", "peer": peer, "op": op, "id": request_id,
-                                "offset": offset, "length": length, "status": status})
+                                "offset": offset, "length": length, "status": status, "error": text})
                 elif text is not None:
                     server.log({"event": "log", "peer": peer, "text": text})
                 elif server.trace:
@@ -294,7 +295,7 @@ class Handler(socketserver.BaseRequestHandler):
             server.log({"event": "disconnect", "peer": peer, **stats})
 
 
-def udp_replies(volumes, data, patch_handler=None):
+def udp_replies(volumes, data, patch_handler=None, log=None):
     """Return the datagrams answering one NLU2 request, or None to ignore it."""
     if len(data) != UDP_REQUEST.size:
         return None
@@ -331,7 +332,9 @@ def udp_replies(volumes, data, patch_handler=None):
         return [UDP_HEADER.pack(UDP_MAGIC, request_id, OUT_OF_RANGE, 0, length)]
     try:
         body = image.read(offset, length)
-    except (OSError, ValueError):
+    except Exception as error:
+        if log:
+            log({"event": "read-failed", "volume": volume, "offset": offset, "length": length, "error": repr(error)})
         return [UDP_HEADER.pack(UDP_MAGIC, request_id, IO_ERROR, 0, length)]
     return [UDP_HEADER.pack(UDP_MAGIC, request_id, OK, at, length) + body[at:at + UDP_CHUNK]
             for at in range(0, length, UDP_CHUNK)]
@@ -364,8 +367,12 @@ def serve_udp(sock, volumes, log, trace, refresh=None, patch_handler=None, activ
         batch = receive_batch(sock)
         skip = superseded_reads(batch)
         for index, (data, peer) in enumerate(batch):
-            if index not in skip:
+            if index in skip:
+                continue
+            try:
                 serve_datagram(sock, data, peer, volumes, log, trace, refresh, patch_handler, activity)
+            except Exception:
+                log({"event": "udp-failed", "peer": peer[0], "error": traceback.format_exc()})
 
 
 def serve_datagram(sock, data, peer, volumes, log, trace, refresh, patch_handler, activity):
@@ -386,7 +393,7 @@ def serve_datagram(sock, data, peer, volumes, log, trace, refresh, patch_handler
                 activity["playing"] = True
         if refresh and op == OP_INFO and volume == CATALOG_VOLUME:
             refresh(volumes)
-    replies = udp_replies(volumes, data, patch_handler)
+    replies = udp_replies(volumes, data, patch_handler, log)
     if replies is None:
         log({"event": "udp-ignored", "peer": peer[0], "bytes": len(data)})
         return
