@@ -1,3 +1,4 @@
+import hashlib
 import shutil
 import subprocess
 import sys
@@ -7,6 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import library  # noqa: E402
 import zarchive  # noqa: E402
 from zar_fixture import FILES, content  # noqa: E402
 
@@ -54,6 +56,53 @@ class ZArchiveTest(unittest.TestCase):
             handle.flush()
             with self.assertRaises(ValueError):
                 zarchive.ZArchiveReader(handle.name)
+
+    def test_virtual_disc_bytes(self):
+        disc = library.ArchiveDisc(FIXTURE)
+        self.assertEqual(disc.size, 282624)
+        for step in (disc.size, 7777):
+            data = b"".join(disc.read(at, min(step, disc.size - at)) for at in range(0, disc.size, step))
+            self.assertEqual(hashlib.sha256(data).hexdigest(),
+                             "7b3e853d4267d4f2bd9fefbf2ea440a93177d13156a6c1ed70688c988dfc815c")
+
+    def test_reads_past_the_first_block_record(self):
+        data = b"".join(i.to_bytes(4) for i in range(600000))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "out.zar"
+            writer = zarchive.ZArchiveWriter(path)
+            writer.add_file("a.bin", [data])
+            writer.close()
+            reader = zarchive.ZArchiveReader(path)
+            self.assertEqual(reader.read(0, len(data)), data)
+            for at in (16 * zarchive.BLOCK, 32 * zarchive.BLOCK):
+                self.assertEqual(reader.read(at - 3, 9), data[at - 3:at + 6])
+
+    def test_rejects_corrupt_tables(self):
+        good = FIXTURE.read_bytes()
+        footer = zarchive.FOOTER.unpack(good[-zarchive.FOOTER.size:])
+        records, records_size, names, names_size, tree, tree_size = range(2, 8)
+        cases = [(records_size, footer[records_size] + 1), (tree_size, footer[tree_size] + 1),
+                 (records_size, 40 << 30), (names_size, 1 << 63), (tree_size, 16 << 30),
+                 (records, len(good)), (names, len(good)), (tree, (1 << 64) - 1)]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "bad.zar"
+            for field, value in cases:
+                with self.subTest(field=field, value=value):
+                    changed = list(footer)
+                    changed[field] = value
+                    path.write_bytes(good[:-zarchive.FOOTER.size] + zarchive.FOOTER.pack(*changed))
+                    with self.assertRaises(ValueError):
+                        zarchive.ZArchiveReader(path)
+
+    def test_block_past_the_end_is_an_error(self):
+        data = bytearray(FIXTURE.read_bytes())
+        records = zarchive.FOOTER.unpack(data[-zarchive.FOOTER.size:])[2]
+        data[records:records + 8] = len(data).to_bytes(8)
+        with tempfile.NamedTemporaryFile() as handle:
+            handle.write(data)
+            handle.flush()
+            with self.assertRaises(ValueError):
+                zarchive.ZArchiveReader(handle.name).read(0, 1)
 
 
 if __name__ == "__main__":

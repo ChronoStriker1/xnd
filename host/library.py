@@ -113,10 +113,11 @@ class ArchiveDisc:
         import zarchive
         self.path = path
         self.archive = zarchive.ZArchiveReader(path)
-        files = sorted(((p, n.size, n.offset) for p, n in self.archive.walk() if n.is_file), key=lambda f: f[2])
+        nodes = list(self.archive.walk())
+        files = sorted(((p, n.size, n.offset) for p, n in nodes if n.is_file), key=lambda f: f[2])
         self.disc = xdvdfs.VirtualDisc(files, self.archive.read)
         self.size = self.disc.size
-        self.default_xbe = next((n for p, n in self.archive.walk() if p.lower() == "default.xbe"), None)
+        self.default_xbe = next((n for p, n in nodes if p.lower() == "default.xbe"), None)
 
     def read(self, offset, length):
         return self.disc.read(offset, length)
