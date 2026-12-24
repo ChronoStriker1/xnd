@@ -113,10 +113,11 @@ class ArchiveDisc:
         import zarchive
         self.path = path
         self.archive = zarchive.ZArchiveReader(path)
-        files = sorted(((p, n.size, n.offset) for p, n in self.archive.walk() if n.is_file), key=lambda f: f[2])
+        nodes = list(self.archive.walk())
+        files = sorted(((p, n.size, n.offset) for p, n in nodes if n.is_file), key=lambda f: f[2])
         self.disc = xdvdfs.VirtualDisc(files, self.archive.read)
         self.size = self.disc.size
-        self.default_xbe = next((n for p, n in self.archive.walk() if p.lower() == "default.xbe"), None)
+        self.default_xbe = next((n for p, n in nodes if p.lower() == "default.xbe"), None)
 
     def read(self, offset, length):
         return self.disc.read(offset, length)
@@ -353,6 +354,7 @@ def probe_image(path):
         if disc.default_xbe is None:
             return None
         xbe = disc.archive.read(disc.default_xbe.offset, min(disc.default_xbe.size, 1 << 20))
+        disc.archive.cache.clear()
         return (disc, *read_certificate(xbe))
     if path.suffix.lower() == ".cci":
         import cci
@@ -801,8 +803,8 @@ def scan(folders, metadata, log=print, previous=None):
         else:
             try:
                 probed = probe_image(path)
-            except (OSError, ValueError, struct.error, UnicodeDecodeError) as error:
-                log({"event": "image-skipped", "file": path.name, "error": str(error)})
+            except Exception as error:
+                log({"event": "image-skipped", "file": path.name, "error": str(error) or type(error).__name__})
                 continue
             if probed is None:
                 log({"event": "image-skipped", "file": path.name, "error": "no XDVDFS game partition"})
