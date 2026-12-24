@@ -2395,7 +2395,7 @@ menu_choice_t run_menu(netdisk_t *module, const char *server, uint32_t *volume, 
     }
     load_state(&m);
 
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0 || TTF_Init() != 0) {
+    if (SDL_Init(SDL_INIT_VIDEO) != 0 || TTF_Init() != 0) {
         snprintf(error, error_size, "SDL init failed: %s", SDL_GetError());
         return MENU_FAILED;
     }
@@ -2416,8 +2416,15 @@ menu_choice_t run_menu(netdisk_t *module, const char *server, uint32_t *volume, 
         snprintf(m.status, sizeof m.status, "%s", cat_err);
     }
 
+    render(&m);
+    SDL_UpdateWindowSurface(window);
+    if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0) {
+        snprintf(error, error_size, "controller init failed: %s", SDL_GetError());
+        return MENU_FAILED;
+    }
+
     menu_choice_t choice = MENU_FAILED;
-    bool done = false, dirty = true;
+    bool done = false, dirty = false;
     int held_dx = 0, held_dy = 0;
     int dpad_dx = 0, dpad_dy = 0;
     int stick_dx = 0, stick_dy = 0;
