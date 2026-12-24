@@ -211,6 +211,7 @@ main{padding:14px 18px 40px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(275px,1fr));gap:12px}
 .card{display:flex;gap:12px;background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:10px;
   cursor:pointer;transition:border-color .15s,transform .12s}
+.card[hidden]{display:none}
 .card:hover{border-color:var(--accent);transform:translateY(-1px)}
 .thumb{width:64px;height:90px;flex:0 0 64px;border-radius:5px;background:#0a0f0c;border:1px solid var(--border);
   object-fit:contain;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:11px;text-align:center}
@@ -482,6 +483,7 @@ async function loadGames(){
     sp.textContent = IGDB_OK ? 'Ready • IGDB connected' : 'Ready • IGDB not configured';
     sp.className = 'pill live';
   }
+  buildCards();
   renderGrid();
 }
 
@@ -494,7 +496,7 @@ function duplicateTitleIds(){
 function renderGrid(){
   const q = document.getElementById('filterInput').value.trim().toLowerCase();
   const dupes = duplicateTitleIds();
-  const list = GAMES.filter(g => {
+  const shown = new Set(GAMES.filter(g => {
     if(FILTER_MODE === 'no-igdb' && g.sources.includes('igdb')) return false;
     if(FILTER_MODE === 'no-cover' && g.has_cover) return false;
     if(FILTER_MODE === 'cheats' && !(g.cheat_count > 0)) return false;
@@ -507,11 +509,16 @@ function renderGrid(){
       || (g.serial||'').toLowerCase().includes(q)
       || (g.title_id||'').toLowerCase().includes(q)
       || (g.format||'').toLowerCase().includes(q);
-  });
+  }));
+  for(const g of GAMES) g.card.toggleAttribute('hidden', !shown.has(g));
+}
+
+function buildCards(){
+  const dupes = duplicateTitleIds();
   const grid = document.getElementById('grid');
   grid.innerHTML = '';
-  for(const g of list){
-    const card = document.createElement('div');
+  for(const g of GAMES){
+    const card = g.card = document.createElement('div');
     card.className = 'card';
     card.onclick = () => openModal(g);
     let thumb;
