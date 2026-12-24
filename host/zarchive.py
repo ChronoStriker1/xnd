@@ -5,6 +5,7 @@ from compression import zstd
 from dataclasses import dataclass, field
 import hashlib
 import struct
+import threading
 
 BLOCK = 64 * 1024
 RECORD_ENTRIES = 16
@@ -14,6 +15,7 @@ FOOTER = struct.Struct(">12Q32sQII")
 MAGIC = 0x169F52D6
 VERSION = 0x61BF3A01
 ROOT_NAME = 0x7FFFFFFF
+MAX_TABLE = 64 << 20
 
 
 def name_key(name):
@@ -41,14 +43,15 @@ class ZArchiveReader:
             raise ValueError(f"{path} is not a ZArchive")
         if total != self.handle.seek(0, 2):
             raise ValueError(f"{path} is truncated")
+        if rec_size % RECORD.size or tree_size % ENTRY.size or max(rec_size, names_size, tree_size) > MAX_TABLE:
+            raise ValueError(f"{path} has a bad table size")
         self.data_offset, self.data_size = data_off, data_size
-        self.records = [RECORD.unpack(self._read(rec_off + i, RECORD.size))
-                        for i in range(0, rec_size, RECORD.size)]
+        self.records = self._read(rec_off, rec_size)
         self.names = self._read(names_off, names_size)
-        tree = self._read(tree_off, tree_size)
-        self.entries = [ENTRY.unpack_from(tree, i) for i in range(0, tree_size, ENTRY.size)]
+        self.entries = self._read(tree_off, tree_size)
         self.cache = OrderedDict()
         self.cache_blocks = cache_blocks
+        self.lock = threading.Lock()
         self.root = self._node(0)
 
     def _read(self, offset, length):
@@ -67,18 +70,18 @@ class ZArchiveReader:
         return self.names[start:start + length].decode("utf-8", "surrogateescape")
 
     def _node(self, index):
-        flags, a, b, c = self.entries[index]
+        flags, a, b, c = ENTRY.unpack_from(self.entries, index * ENTRY.size)
         name = "" if flags & 0x7FFFFFFF == ROOT_NAME else self._name(flags & 0x7FFFFFFF)
         if flags & 0x80000000:
             return Node(name, True, a | (c & 0xFFFF) << 32, b | (c & 0xFFFF0000) << 16)
-        return Node(name, False, children=[self._node(i) for i in range(a, a + b)])
+        return Node(name, False, children=range(a, a + b))
 
     def _block(self, index):
         block = self.cache.get(index)
         if block is not None:
             self.cache.move_to_end(index)
             return block
-        base, *sizes = self.records[index // RECORD_ENTRIES]
+        base, *sizes = RECORD.unpack_from(self.records, index // RECORD_ENTRIES * RECORD.size)
         within = index % RECORD_ENTRIES
         offset = base + sum(s + 1 for s in sizes[:within])
         size = sizes[within] + 1
@@ -100,14 +103,16 @@ class ZArchiveReader:
         while length:
             block, within = divmod(offset, BLOCK)
             n = min(length, BLOCK - within)
-            parts.append(self._block(block)[within:within + n])
+            with self.lock:
+                data = self._block(block)
+            parts.append(data[within:within + n])
             offset += n
             length -= n
         return b"".join(parts)
 
     def walk(self, node=None, prefix=""):
         node = node or self.root
-        for child in node.children:
+        for child in map(self._node, node.children):
             path = f"{prefix}{child.name}"
             yield path, child
             if not child.is_file:
