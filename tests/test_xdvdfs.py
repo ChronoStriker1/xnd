@@ -1,9 +1,14 @@
+import hashlib
+import itertools
 import os
+import random
 import struct
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -140,6 +145,41 @@ class ConvertTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             self.assert_convert_fails(Path(folder), {"game.iso": data[:-400000]})
             self.assert_convert_fails(Path(folder), {"game.iso": data[:-400000], "game.zar": b"older archive"})
+
+    def test_compression_failure_leaves_no_archive_and_no_threads(self):
+        calls = itertools.count(1)
+
+        def compress(block, level):
+            if next(calls) == 20:
+                raise OSError("compression failed")
+            return b""
+
+        before, after = threading.enumerate(), None
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(zar_convert.zarchive.zstd, "compress", compress):
+            image = Path(folder) / "game.iso"
+            image.write_bytes(disc_image([("a.bin", b"a" * 5000000)]))
+            try:
+                zar_convert.convert(image, Path(folder) / "game.zar", log=lambda *_: None)
+            except OSError as error:
+                after, message = threading.enumerate(), str(error)
+            self.assertEqual([p.name for p in Path(folder).iterdir()], ["game.iso"])
+        self.assertEqual(after, before)
+        self.assertEqual(message, "compression failed")
+
+    def test_archive_matches_known_good_hash(self):
+        data = disc_image([
+            ("default.xbe", random.Random(1).randbytes(70000)),
+            ("data/repeat.bin", random.Random(3).randbytes(1000) * 700),
+            ("data/zeros.bin", bytes(300001)),
+            ("data/noise.bin", random.Random(2).randbytes(700000)),
+            ("empty.dat", b""),
+        ])
+        with tempfile.TemporaryDirectory() as folder:
+            image, archive = Path(folder) / "game.iso", Path(folder) / "game.zar"
+            image.write_bytes(data)
+            zar_convert.convert(image, archive, log=lambda *_: None)
+            self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(),
+                             "4045943a365a2441413a1a014e6a8751976f0c65b1d860ad0483546a0d42fb68")
 
     @unittest.skipUnless(os.path.exists("/dev/full"), "needs /dev/full")
     def test_full_disk_leaves_no_archive(self):

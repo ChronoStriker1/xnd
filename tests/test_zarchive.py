@@ -5,8 +5,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -109,6 +111,45 @@ class ZArchiveTest(unittest.TestCase):
             finally:
                 sys.setswitchinterval(interval)
         self.assertEqual(wrong, [])
+
+    def test_writer_uses_no_more_threads_than_cpus(self):
+        for cpus, expected_threads in ((1, 1), (2, 2), (64, 4)):
+            together = threading.Barrier(expected_threads)
+            threads = set()
+
+            def compress(block, level):
+                threads.add(threading.get_ident())
+                together.wait(10)
+                return b"x"
+
+            with (self.subTest(cpus=cpus), tempfile.TemporaryDirectory() as folder,
+                  mock.patch.object(zarchive.os, "process_cpu_count", return_value=cpus),
+                  mock.patch.object(zarchive.zstd, "compress", compress)):
+                writer = zarchive.ZArchiveWriter(Path(folder) / "out.zar")
+                writer.add_file("a.bin", [bytes(16 * zarchive.BLOCK)])
+                writer.close()
+                self.assertEqual(len(threads), expected_threads)
+
+    def test_writer_keeps_few_blocks_in_memory(self):
+        finished = []
+        waiting = []
+
+        def compress(block, level):
+            time.sleep(0.001)
+            finished.append(1)
+            return b"x"
+
+        def chunks():
+            for i in range(100):
+                waiting.append(i - len(finished))
+                yield bytes(zarchive.BLOCK)
+
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(zarchive.zstd, "compress", compress):
+            writer = zarchive.ZArchiveWriter(Path(folder) / "out.zar")
+            writer.add_file("a.bin", chunks())
+            writer.close()
+        self.assertEqual(len(finished), 100)
+        self.assertLessEqual(max(waiting), 8)
 
     def test_scan_skips_a_corrupt_archive(self):
         good = FIXTURE.read_bytes()

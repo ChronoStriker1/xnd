@@ -1,10 +1,12 @@
 """Read and write ZArchive (.zar) files: zstd-compressed file archives from https://github.com/Exzap/ZArchive."""
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from compression import zstd
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from dataclasses import dataclass, field
 import hashlib
+import os
 import struct
 import threading
 
@@ -17,6 +19,7 @@ MAGIC = 0x169F52D6
 VERSION = 0x61BF3A01
 ROOT_NAME = 0x7FFFFFFF
 MAX_TABLE = 64 << 20
+MAX_THREADS = 4
 
 
 def name_key(name):
@@ -124,6 +127,8 @@ class ZArchiveWriter:
     def __init__(self, path, level=6):
         self.handle = open(path, "wb")
         self.level = level
+        self.pool = ThreadPoolExecutor(min(MAX_THREADS, os.process_cpu_count() or 1))
+        self.jobs = deque()
         self.sha = hashlib.sha256()
         self.written = 0
         self.pending = bytearray()
@@ -138,10 +143,17 @@ class ZArchiveWriter:
         self.sha.update(data)
         self.written += len(data)
 
+    def _compress(self, block):
+        compressed = zstd.compress(block, self.level)
+        return compressed if len(compressed) < BLOCK else block
+
     def _store(self, block):
-        compressed = zstd.compress(bytes(block), self.level)
-        if len(compressed) >= BLOCK:
-            compressed = bytes(block)
+        self.jobs.append(self.pool.submit(self._compress, block))
+        if len(self.jobs) > 2 * MAX_THREADS:
+            self._write_block()
+
+    def _write_block(self):
+        compressed = self.jobs.popleft().result()
         if self.blocks % RECORD_ENTRIES == 0:
             self.records.append([self.written] + [0] * RECORD_ENTRIES)
         self.records[-1][1 + self.blocks % RECORD_ENTRIES] = len(compressed) - 1
@@ -184,6 +196,9 @@ class ZArchiveWriter:
     def close(self):
         if self.pending:
             self._append(bytes(BLOCK - len(self.pending)))
+        while self.jobs:
+            self._write_block()
+        self.pool.shutdown()
         data_size = self.written
         self._out(bytes(-self.written % 8))
         records_offset = self.written
@@ -232,5 +247,6 @@ class ZArchiveWriter:
         self.handle.close()
 
     def abort(self):
+        self.pool.shutdown(cancel_futures=True)
         with contextlib.suppress(OSError):
             self.handle.close()
