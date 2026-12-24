@@ -544,14 +544,23 @@ class Metadata:
     def overrides_path(self):
         return self.cache / "overrides.json"
 
-    def load_overrides(self):
-        path = self.overrides_path
-        if not path.is_file():
-            return {}
+    def _read_overrides(self):
         try:
-            data = json.loads(path.read_text())
-            return data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
+            content = self.overrides_path.read_text()
+            data = json.loads(content) if content.strip() else {}
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as error:
+            reason = getattr(error, "strerror", None) or error
+            raise ValueError(f"overrides.json was left unchanged because it cannot be read: {reason}") from error
+        if not isinstance(data, dict):
+            raise ValueError("overrides.json was left unchanged because it does not hold a JSON object")
+        return data
+
+    def load_overrides(self):
+        try:
+            return self._read_overrides()
+        except ValueError:
             return {}
 
     def _write_overrides(self, data):
@@ -599,7 +608,7 @@ class Metadata:
                 cleaned[field_name] = val.strip()
         if isinstance(entry.get("cover_file"), str) and entry["cover_file"].strip():
             cleaned["cover_file"] = Path(entry["cover_file"]).name
-        overrides = self.load_overrides()
+        overrides = self._read_overrides()
         if cleaned:
             overrides[key] = cleaned
         else:
@@ -608,7 +617,7 @@ class Metadata:
         return cleaned
 
     def delete_override(self, key):
-        overrides = self.load_overrides()
+        overrides = self._read_overrides()
         old = overrides.pop(key, None)
         self._write_overrides(overrides)
         if isinstance(old, dict) and old.get("cover_file"):

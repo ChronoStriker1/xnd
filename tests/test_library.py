@@ -279,6 +279,26 @@ class OverridesFileTests(unittest.TestCase):
             self.meta.delete_override("a.iso")
             self.assertEqual(self.meta.override_for(None, "a.iso"), {})
 
+    def test_save_and_delete_leave_a_file_they_cannot_read(self):
+        for bad in (b'{"a.iso": {"title": "One"},}', b'["a.iso"]', b"\xff\xfe{}"):
+            with self.subTest(bad=bad):
+                self.path.write_bytes(bad)
+                with self.assertRaisesRegex(ValueError, "left unchanged"):
+                    self.meta.save_override("b.iso", {"title": "Two"})
+                with self.assertRaisesRegex(ValueError, "left unchanged"):
+                    self.meta.delete_override("a.iso")
+                self.assertEqual(self.path.read_bytes(), bad)
+        self.write('{"a.iso": {"title": "One"}}')
+        with mock.patch.object(Path, "read_text", side_effect=OSError(24, "Too many open files")):
+            with self.assertRaisesRegex(ValueError, "Too many open files"):
+                self.meta.save_override("b.iso", {"title": "Two"})
+        self.assertEqual(self.meta.load_overrides(), {"a.iso": {"title": "One"}})
+
+    def test_save_replaces_an_empty_file(self):
+        self.write("")
+        self.meta.save_override("a.iso", {"title": "One"})
+        self.assertEqual(self.meta.load_overrides(), {"a.iso": {"title": "One"}})
+
     def test_save_during_another_threads_read_is_not_lost(self):
         self.meta.save_override("a.iso", {"title": "One"})
         load = self.meta.load_overrides
