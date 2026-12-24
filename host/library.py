@@ -114,8 +114,9 @@ class ArchiveDisc:
         self.path = path
         self.archive = zarchive.ZArchiveReader(path)
         nodes = list(self.archive.walk())
+        dirs = [p for p, n in nodes if not n.is_file]
         files = sorted(((p, n.size, n.offset) for p, n in nodes if n.is_file), key=lambda f: f[2])
-        self.disc = xdvdfs.VirtualDisc(files, self.archive.read)
+        self.disc = xdvdfs.VirtualDisc(files, self.archive.read, directories=dirs)
         self.size = self.disc.size
         self.default_xbe = next((n for p, n in nodes if p.lower() == "default.xbe"), None)
 
@@ -137,12 +138,15 @@ class FolderDisc:
         self._fds = {}
         self._fd_order = []
         entries = []
+        dirs = []
         cursor = 0
         self.default_xbe_path = None
         for dirpath, dirnames, filenames in os.walk(self.path):
             dirnames.sort(key=str.lower)
             filenames.sort(key=str.lower)
             rel_dir = Path(dirpath).relative_to(self.path)
+            if rel_dir != Path("."):
+                dirs.append(rel_dir.as_posix())
             for fname in filenames:
                 fpath = Path(dirpath) / fname
                 if not fpath.is_file():
@@ -156,7 +160,7 @@ class FolderDisc:
                     self._starts.append(cursor)
                     self._spans.append((cursor, size, fpath))
                     cursor += size
-        self.disc = xdvdfs.VirtualDisc(entries, self._read_source)
+        self.disc = xdvdfs.VirtualDisc(entries, self._read_source, directories=dirs)
         self.size = self.disc.size
 
     def _get_fd(self, fpath):

@@ -96,7 +96,7 @@ def _table(entries):
 class VirtualDisc:
     """An XDVDFS image laid out from files; read(offset, length) serves its bytes."""
 
-    def __init__(self, files, read_source):
+    def __init__(self, files, read_source, directories=()):
         """files: iterable of (path, size, source_offset) in the order to lay them out."""
         self.read_source = read_source
         root = _Dir("")
@@ -106,42 +106,58 @@ class VirtualDisc:
             directory = root
             for part in parents:
                 directory = directory.children.setdefault(part.upper(), _Dir(part))
-            if not isinstance(directory, _Dir):
-                raise ValueError(f"{path} is inside a file")
+                if not isinstance(directory, _Dir):
+                    raise ValueError(f"{path} is inside a file")
             node = _File(name, size, source)
             directory.children[name.upper()] = node
             ordered.append(node)
+        for path in directories:
+            parts = [p for p in path.split("/") if p]
+            directory = root
+            for part in parts:
+                directory = directory.children.setdefault(part.upper(), _Dir(part))
+                if not isinstance(directory, _Dir):
+                    raise ValueError(f"{path} conflicts with a file")
 
-        directories, queue = [], [root]
+        dirs, queue = [], [root]
         while queue:
             directory = queue.pop(0)
-            directories.append(directory)
+            dirs.append(directory)
             queue += [c for c in directory.children.values() if isinstance(c, _Dir)]
 
-        sizes = {id(d): len(_table([(c.name, 0, 0, 0) for c in self._sorted(d)])) for d in directories}
+        sizes = {}
         sector = VOLUME_SECTOR + 1
-        for directory in directories:
-            directory.sector = sector
-            sector += sizes[id(directory)] // SECTOR
+        for directory in dirs:
+            if directory is root or directory.children:
+                sz = len(_table([(c.name, 0, 0, 0) for c in self._sorted(directory)]))
+                sizes[id(directory)] = sz
+                directory.sector = sector
+                sector += sz // SECTOR
+            else:
+                sizes[id(directory)] = 0
+                directory.sector = 0
         for node in ordered:
             node.sector = sector if node.size else 0
             sector += -(-node.size // SECTOR)
         self.size = sector * SECTOR
 
-        for directory in reversed(directories):
-            directory.table = _table([
-                (c.name, c.sector, len(c.table) if isinstance(c, _Dir) else c.size,
-                 ATTR_DIRECTORY if isinstance(c, _Dir) else ATTR_ARCHIVE)
-                for c in self._sorted(directory)])
-            if len(directory.table) != sizes[id(directory)]:
-                raise AssertionError("directory table size depends on sector numbers")
+        for directory in reversed(dirs):
+            if directory is root or directory.children:
+                directory.table = _table([
+                    (c.name, c.sector, len(c.table) if isinstance(c, _Dir) else c.size,
+                     ATTR_DIRECTORY if isinstance(c, _Dir) else ATTR_ARCHIVE)
+                    for c in self._sorted(directory)])
+                if len(directory.table) != sizes[id(directory)]:
+                    raise AssertionError("directory table size depends on sector numbers")
+            else:
+                directory.table = b""
 
         volume = bytearray(SECTOR)
         volume[:20] = MAGIC
         struct.pack_into("<II", volume, 0x14, root.sector, len(root.table))
         volume[0x7EC:0x7EC + 20] = MAGIC
         extents = [(VOLUME_SECTOR * SECTOR, bytes(volume), None)]
-        extents += [(d.sector * SECTOR, d.table, None) for d in directories]
+        extents += [(d.sector * SECTOR, d.table, None) for d in dirs if d.table]
         extents += [(n.sector * SECTOR, n.size, n.source) for n in ordered if n.size]
         extents.sort(key=lambda e: e[0])
         self.tables = b"".join(data for _, data, source in extents if source is None)
