@@ -156,7 +156,7 @@ class _CCIPart:
         end = (nxt & 0x7FFFFFFF) << self.index_alignment
         span = end - pos
         if span <= 0:
-            return bytes(self.block_size)
+            raise ValueError(f"invalid CCI sector length {span}")
         raw = os.pread(self._fd, span, pos)
         if len(raw) != span:
             raise OSError(f"short CCI sector read: {len(raw)} of {span} bytes")
