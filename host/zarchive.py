@@ -2,6 +2,7 @@
 
 from collections import OrderedDict
 from compression import zstd
+import contextlib
 from dataclasses import dataclass, field
 import hashlib
 import struct
@@ -229,3 +230,7 @@ class ZArchiveWriter:
         self.sha.update(FOOTER.pack(*sections, bytes(32), total, VERSION, MAGIC))
         self.handle.write(FOOTER.pack(*sections, self.sha.digest(), total, VERSION, MAGIC))
         self.handle.close()
+
+    def abort(self):
+        with contextlib.suppress(OSError):
+            self.handle.close()

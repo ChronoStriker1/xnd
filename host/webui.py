@@ -120,11 +120,12 @@ class _ConvertManager:
         def worker():
             try:
                 import zar_convert
-                zar_convert.convert(game.path, out_path, log=lambda msg: None)
-                with self._lock:
-                    self._state["stage"] = "verifying"
-                    self._state["dst_size"] = out_path.stat().st_size
-                files_ok = zar_convert.verify(game.path, out_path)
+                with zar_convert.partial_file(out_path) as partial:
+                    zar_convert.write_archive(game.path, partial)
+                    with self._lock:
+                        self._state["stage"] = "verifying"
+                        self._state["dst_size"] = partial.stat().st_size
+                    files_ok = zar_convert.verify(game.path, partial)
                 with self._lock:
                     self._state["running"] = False
                     self._state["stage"] = f"done ({files_ok} files verified)"

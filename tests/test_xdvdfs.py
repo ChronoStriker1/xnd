@@ -1,3 +1,4 @@
+import os
 import struct
 import sys
 import tempfile
@@ -114,7 +115,39 @@ class VirtualDiscTest(unittest.TestCase):
         self.assertEqual(lookup(disc.read, "b/x"), (36, 1))
 
 
+def disc_image(files):
+    data = b"".join(body for _, body in files)
+    layout, at = [], 0
+    for path, body in files:
+        layout.append((path, len(body), at))
+        at += len(body)
+    disc = xdvdfs.VirtualDisc(layout, lambda start, n: data[start:start + n])
+    return disc.read(0, disc.size)
+
+
 class ConvertTest(unittest.TestCase):
+    def assert_convert_fails(self, folder, before):
+        for name, data in before.items():
+            (folder / name).write_bytes(data)
+        with self.assertRaises(OSError):
+            zar_convert.convert(folder / "game.iso", folder / "game.zar", log=lambda *_: None)
+        self.assertEqual({p.name for p in folder.iterdir()}, before.keys())
+        self.assertEqual({name: (folder / name).read_bytes() for name in before}, before)
+
+    def test_truncated_image_leaves_no_archive(self):
+        data = disc_image([("default.xbe", b"XBEH" * 1000), ("data/a.bin", b"a" * 300000), ("data/z.bin", b"z" * 700000)])
+        with tempfile.TemporaryDirectory() as folder:
+            self.assert_convert_fails(Path(folder), {"game.iso": data[:-400000]})
+            self.assert_convert_fails(Path(folder), {"game.iso": data[:-400000], "game.zar": b"older archive"})
+
+    @unittest.skipUnless(os.path.exists("/dev/full"), "needs /dev/full")
+    def test_full_disk_leaves_no_archive(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for size in (3, 2000000):
+                with self.subTest(size=size):
+                    os.symlink("/dev/full", Path(folder) / "game.zar.part")
+                    self.assert_convert_fails(Path(folder), {"game.iso": disc_image([("a.bin", b"a" * size)])})
+
     def test_convert_and_verify_xiso(self):
         with tempfile.TemporaryDirectory() as folder:
             image = Path(folder) / "game.iso"

@@ -4,6 +4,7 @@ usage: zar_convert.py convert IMAGE [OUTPUT.zar]
        zar_convert.py verify IMAGE ARCHIVE.zar
 """
 
+import contextlib
 import hashlib
 import os
 from pathlib import Path
@@ -34,22 +35,41 @@ def image_entries(path):
     return handle, offset, list(xdvdfs.walk(read, offset))
 
 
-def convert(image, output, log=print):
-    handle, offset, entries = image_entries(image)
+@contextlib.contextmanager
+def partial_file(output):
     partial = output.with_name(output.name + ".part")
-    writer = zarchive.ZArchiveWriter(partial)
-    for path, _, _, is_directory in entries:
-        if is_directory:
-            writer.add_directory(path)
-    files = sorted((e for e in entries if not e[3]), key=lambda e: (e[1], e[0]))
-    for path, sector, size, _ in files:
-        start = offset + sector * xdvdfs.SECTOR
-        writer.add_file(path, (os.pread(handle.fileno(), min(CHUNK, size - at), start + at)
-                               for at in range(0, size, CHUNK)))
-    writer.close()
-    handle.close()
-    partial.rename(output)
-    log(f"{output.name}: {len(files)} files, {os.path.getsize(image)} -> {os.path.getsize(output)} bytes")
+    try:
+        yield partial
+        partial.rename(output)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+
+
+def write_archive(image, partial):
+    handle, offset, entries = image_entries(image)
+    with handle:
+        read = image_reader(handle, offset)
+        writer = zarchive.ZArchiveWriter(partial)
+        try:
+            for path, _, _, is_directory in entries:
+                if is_directory:
+                    writer.add_directory(path)
+            files = sorted((e for e in entries if not e[3]), key=lambda e: (e[1], e[0]))
+            for path, sector, size, _ in files:
+                start = sector * xdvdfs.SECTOR
+                writer.add_file(path, (read(start + at, min(CHUNK, size - at)) for at in range(0, size, CHUNK)))
+            writer.close()
+        except BaseException:
+            writer.abort()
+            raise
+    return len(files)
+
+
+def convert(image, output, log=print):
+    with partial_file(output) as partial:
+        count = write_archive(image, partial)
+    log(f"{output.name}: {count} files, {os.path.getsize(image)} -> {os.path.getsize(output)} bytes")
 
 
 def virtual_disc(reader):
