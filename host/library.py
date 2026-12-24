@@ -354,6 +354,7 @@ def probe_image(path):
         if disc.default_xbe is None:
             return None
         xbe = disc.archive.read(disc.default_xbe.offset, min(disc.default_xbe.size, 1 << 20))
+        disc.archive.cache.clear()
         return (disc, *read_certificate(xbe))
     if path.suffix.lower() == ".cci":
         import cci
