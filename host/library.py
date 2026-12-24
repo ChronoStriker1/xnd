@@ -11,6 +11,7 @@ import re
 import shutil
 import struct
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -407,6 +408,7 @@ class Metadata:
         self._igdb_token = None
         self._overrides = (None, {})
         self._overrides_written = None
+        self._overrides_lock = threading.Lock()
 
     def fetch(self, url, target, data=None, headers=None, cache_miss=False):
         if target.exists():
@@ -608,29 +610,31 @@ class Metadata:
                 cleaned[field_name] = val.strip()
         if isinstance(entry.get("cover_file"), str) and entry["cover_file"].strip():
             cleaned["cover_file"] = Path(entry["cover_file"]).name
-        overrides = self._read_overrides()
-        if cleaned:
-            overrides[key] = cleaned
-        else:
-            overrides.pop(key, None)
-        self._write_overrides(overrides)
+        with self._overrides_lock:
+            overrides = self._read_overrides()
+            if cleaned:
+                overrides[key] = cleaned
+            else:
+                overrides.pop(key, None)
+            self._write_overrides(overrides)
         return cleaned
 
     def delete_override(self, key):
-        overrides = self._read_overrides()
-        old = overrides.pop(key, None)
-        self._write_overrides(overrides)
-        if isinstance(old, dict) and old.get("cover_file"):
-            still_used = any(
-                isinstance(v, dict) and v.get("cover_file") == old["cover_file"]
-                for v in overrides.values()
-            )
-            if not still_used:
-                cover_path = self.cache / "custom-covers" / Path(old["cover_file"]).name
-                try:
-                    cover_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+        with self._overrides_lock:
+            overrides = self._read_overrides()
+            old = overrides.pop(key, None)
+            self._write_overrides(overrides)
+            if isinstance(old, dict) and old.get("cover_file"):
+                still_used = any(
+                    isinstance(v, dict) and v.get("cover_file") == old["cover_file"]
+                    for v in overrides.values()
+                )
+                if not still_used:
+                    cover_path = self.cache / "custom-covers" / Path(old["cover_file"]).name
+                    try:
+                        cover_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         return old is not None
 
     def save_custom_cover(self, key, image_bytes):

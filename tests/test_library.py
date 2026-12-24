@@ -3,6 +3,7 @@ import os
 import struct
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -313,6 +314,26 @@ class OverridesFileTests(unittest.TestCase):
             with mock.patch.object(self.meta, "load_overrides", load_then_save):
                 self.assertEqual(self.meta.override_for(None, "a.iso"), {"title": "One"})
             self.assertEqual(self.meta.override_for(None, "a.iso"), {"title": "Two"})
+
+    def test_saves_and_deletes_at_the_same_time_keep_each_other(self):
+        self.meta.save_override("old.iso", {"title": "Old"})
+        read = self.meta._read_overrides
+        others = [threading.Thread(target=self.meta.save_override, args=("b.iso", {"title": "Two"})),
+                  threading.Thread(target=self.meta.delete_override, args=("old.iso",))]
+
+        def read_then_start_others():
+            data = read()
+            with mock.patch.object(self.meta, "_read_overrides", read):
+                for thread in others:
+                    thread.start()
+                    thread.join(0.2)
+            return data
+
+        with mock.patch.object(self.meta, "_read_overrides", read_then_start_others):
+            self.meta.save_override("a.iso", {"title": "One"})
+        for thread in others:
+            thread.join(5)
+        self.assertEqual(self.meta.load_overrides(), {"a.iso": {"title": "One"}, "b.iso": {"title": "Two"}})
 
     def test_edit_outside_the_program_is_picked_up(self):
         self.write('{"a.iso": {"title": "One"}}')
