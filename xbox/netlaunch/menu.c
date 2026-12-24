@@ -1122,6 +1122,13 @@ static bool fetch_cover_now(menu_t *m, int game_idx)
             fclose(wf);
         }
     }
+    uint32_t alpha = UINT32_MAX;
+    for (uint32_t i = 0; i < bytes / 4; i++) {
+        alpha &= ((const uint32_t *)s->pixels)[i];
+    }
+    if (alpha >> 24 == 0xFF) {
+        SDL_SetSurfaceBlendMode(s, SDL_BLENDMODE_NONE);
+    }
     m->covers[game_idx] = s;
     m->cover_lru[game_idx] = ++m->lru_clock;
     m->cached_covers++;
