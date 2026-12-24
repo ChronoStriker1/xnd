@@ -2740,9 +2740,10 @@ menu_choice_t run_menu(netdisk_t *module, const char *server, uint32_t *volume, 
                 adjust_option(&m, held_dx, false, &exit_mode, window);
                 next_repeat = now + 180;
             } else {
+                bool short_list = m.overlay == OVERLAY_OPTIONS || m.overlay == OVERLAY_SEARCH;
                 for (int i = 0; i < REPEAT_MAX_STEPS && SDL_TICKS_PASSED(now, next_repeat); i++) {
                     apply_nav_dir(&m, held_dx, held_dy);
-                    Uint32 elapsed = next_repeat - hold_start;
+                    Uint32 elapsed = short_list ? 0 : next_repeat - hold_start;
                     next_repeat += elapsed > 2000 ? REPEAT_FAST_MS : (elapsed > 1000 ? REPEAT_MED_MS : REPEAT_SLOW_MS);
                 }
                 if (SDL_TICKS_PASSED(now, next_repeat)) {
