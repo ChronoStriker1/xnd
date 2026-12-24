@@ -63,7 +63,9 @@
 #define REPEAT_SLOW_MS 95
 #define REPEAT_MED_MS 45
 #define REPEAT_FAST_MS 22
+#define REPEAT_MAX_STEPS 8
 #define COVER_DEBOUNCE_MS 120
+#define COVER_TIMEOUT_MS 3000
 #define JUMP_BADGE_MS 900
 
 #define STICK_PRESS 14000
@@ -1102,13 +1104,17 @@ static bool fetch_cover_now(menu_t *m, int game_idx)
     }
     if (!from_disk) {
         SDL_LockSurface(s);
+        uint32_t timeout_ms = m->module->timeout_ms;
+        m->module->timeout_ms = COVER_TIMEOUT_MS;
         int32_t status = m->module->fetch(NETDISK_COVER_VOLUME | m->games[game_idx].volume, 0, s->pixels, bytes);
+        m->module->timeout_ms = timeout_ms;
         SDL_UnlockSurface(s);
         if (!NT_SUCCESS(status)) {
             SDL_FreeSurface(s);
             m->cover_failed[game_idx] = 1;
             snprintf(m->status, sizeof m->status, "Cover fetch failed (%08lx)", (unsigned long)status);
-            return false;
+            m->cover_pending = false;
+            return true;
         }
         if (!m->cover_cache_ready) {
             CreateDirectoryA(COVER_CACHE_DIR, NULL);
@@ -1121,6 +1127,13 @@ static bool fetch_cover_now(menu_t *m, int game_idx)
             SDL_UnlockSurface(s);
             fclose(wf);
         }
+    }
+    uint32_t alpha = UINT32_MAX;
+    for (uint32_t i = 0; i < bytes / 4; i++) {
+        alpha &= ((const uint32_t *)s->pixels)[i];
+    }
+    if (alpha >> 24 == 0xFF) {
+        SDL_SetSurfaceBlendMode(s, SDL_BLENDMODE_NONE);
     }
     m->covers[game_idx] = s;
     m->cover_lru[game_idx] = ++m->lru_clock;
@@ -2382,7 +2395,7 @@ menu_choice_t run_menu(netdisk_t *module, const char *server, uint32_t *volume, 
     }
     load_state(&m);
 
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0 || TTF_Init() != 0) {
+    if (SDL_Init(SDL_INIT_VIDEO) != 0 || TTF_Init() != 0) {
         snprintf(error, error_size, "SDL init failed: %s", SDL_GetError());
         return MENU_FAILED;
     }
@@ -2403,8 +2416,15 @@ menu_choice_t run_menu(netdisk_t *module, const char *server, uint32_t *volume, 
         snprintf(m.status, sizeof m.status, "%s", cat_err);
     }
 
+    render(&m);
+    SDL_UpdateWindowSurface(window);
+    if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0) {
+        snprintf(error, error_size, "controller init failed: %s", SDL_GetError());
+        return MENU_FAILED;
+    }
+
     menu_choice_t choice = MENU_FAILED;
-    bool done = false, dirty = true;
+    bool done = false, dirty = false;
     int held_dx = 0, held_dy = 0;
     int dpad_dx = 0, dpad_dy = 0;
     int stick_dx = 0, stick_dy = 0;
@@ -2720,10 +2740,15 @@ menu_choice_t run_menu(netdisk_t *module, const char *server, uint32_t *volume, 
                 adjust_option(&m, held_dx, false, &exit_mode, window);
                 next_repeat = now + 180;
             } else {
-                apply_nav_dir(&m, held_dx, held_dy);
-                Uint32 elapsed = now - hold_start;
-                Uint32 rate = elapsed > 2000 ? REPEAT_FAST_MS : (elapsed > 1000 ? REPEAT_MED_MS : REPEAT_SLOW_MS);
-                next_repeat = now + rate;
+                bool short_list = m.overlay == OVERLAY_OPTIONS || m.overlay == OVERLAY_SEARCH;
+                for (int i = 0; i < REPEAT_MAX_STEPS && SDL_TICKS_PASSED(now, next_repeat); i++) {
+                    apply_nav_dir(&m, held_dx, held_dy);
+                    Uint32 elapsed = short_list ? 0 : next_repeat - hold_start;
+                    next_repeat += elapsed > 2000 ? REPEAT_FAST_MS : (elapsed > 1000 ? REPEAT_MED_MS : REPEAT_SLOW_MS);
+                }
+                if (SDL_TICKS_PASSED(now, next_repeat)) {
+                    next_repeat = now;
+                }
             }
             dirty = true;
         }
