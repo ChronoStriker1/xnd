@@ -1,5 +1,5 @@
 XBE_TITLE = XND
-SRCS = $(CURDIR)/main.c $(CURDIR)/menu.c
+SRCS = $(CURDIR)/main.c $(CURDIR)/menu.c $(CURDIR)/fastmem.c
 NXDK_DIR ?= $(HOME)/Projects/nxdk
 NXDK_SDL = y
 
