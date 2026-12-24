@@ -1,6 +1,7 @@
 """Index a folder of Xbox disc images and attach game information to each one."""
 
 import bisect
+import copy
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -404,6 +405,8 @@ class Metadata:
         self.offline = offline
         self._gamedb = None
         self._igdb_token = None
+        self._overrides = (None, {})
+        self._overrides_written = None
 
     def fetch(self, url, target, data=None, headers=None, cache_miss=False):
         if target.exists():
@@ -557,14 +560,28 @@ class Metadata:
         partial = path.with_name(path.name + ".part")
         partial.write_text(json.dumps(data, indent=2, sort_keys=True))
         partial.replace(path)
+        self._overrides_written = object()
+
+    def _kept_overrides(self):
+        try:
+            st = self.overrides_path.stat()
+        except OSError:
+            return {}
+        key = (self._overrides_written, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+        kept = self._overrides
+        if kept[0] != key:
+            kept = (key, self.load_overrides())
+            if kept[1] or st.st_size <= len("{}"):
+                self._overrides = kept
+        return kept[1]
 
     def override_for(self, serial, filename=None):
-        overrides = self.load_overrides()
+        overrides = self._kept_overrides()
         merged = {}
         if serial and isinstance(overrides.get(serial), dict):
-            merged.update(overrides[serial])
+            merged.update(copy.deepcopy(overrides[serial]))
         if filename and isinstance(overrides.get(filename), dict):
-            merged.update(overrides[filename])
+            merged.update(copy.deepcopy(overrides[filename]))
         return merged
 
     def save_override(self, key, entry):
