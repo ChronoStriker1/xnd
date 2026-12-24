@@ -83,7 +83,10 @@ class ZArchiveReader:
         offset = base + sum(s + 1 for s in sizes[:within])
         size = sizes[within] + 1
         raw = self._read(self.data_offset + offset, size)
-        block = raw if size == BLOCK else zstd.decompress(raw)
+        try:
+            block = raw if size == BLOCK else zstd.decompress(raw)
+        except zstd.ZstdError as error:
+            raise ValueError(f"{self.path}: block {index} is damaged: {error}") from error
         if len(block) != BLOCK:
             raise ValueError(f"{self.path}: block {index} decompressed to {len(block)} bytes")
         self.cache[index] = block

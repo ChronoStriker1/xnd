@@ -237,7 +237,7 @@ def handle_request(image, op, length, offset, payload):
             return OUT_OF_RANGE, b"", None
         try:
             return OK, image.read(offset, length), None
-        except OSError:
+        except (OSError, ValueError):
             return IO_ERROR, b"", None
     if op == OP_LOG:
         if offset or not 0 < length <= MAX_LOG:
@@ -331,7 +331,7 @@ def udp_replies(volumes, data, patch_handler=None):
         return [UDP_HEADER.pack(UDP_MAGIC, request_id, OUT_OF_RANGE, 0, length)]
     try:
         body = image.read(offset, length)
-    except OSError:
+    except (OSError, ValueError):
         return [UDP_HEADER.pack(UDP_MAGIC, request_id, IO_ERROR, 0, length)]
     return [UDP_HEADER.pack(UDP_MAGIC, request_id, OK, at, length) + body[at:at + UDP_CHUNK]
             for at in range(0, length, UDP_CHUNK)]
