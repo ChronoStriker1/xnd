@@ -230,6 +230,7 @@ class Game:
     disc_group: str = ""
     disc_num: int = 0
     disc_total: int = 0
+    cover_file: bytes = b""
 
     @property
     def size(self):
@@ -854,6 +855,7 @@ def scan(folders, metadata, log=print, previous=None):
         else:
             bgra_cache = None
         game = Game(path, disc, title_id, xbe_title, regions, info, cover_pixels(cover, bgra_cache))
+        game.cover_file = cover if cover and len(cover) <= COVER_WIDTH * COVER_HEIGHT * 4 else b""
         game._override_tag = tag
         if key is not None:
             cache[key] = game

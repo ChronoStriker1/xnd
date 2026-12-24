@@ -12,6 +12,7 @@ import threading
 import time
 import urllib.error
 import urllib.parse
+import zlib
 
 import cheats as cheats_mod
 import library
@@ -33,6 +34,17 @@ def bgra_to_bmp(bgra, width=library.COVER_WIDTH, height=library.COVER_HEIGHT):
         40, width, -height, 1, 32, 0, len(bgra), 2835, 2835, 0, 0,
     )
     return header + bgra
+
+
+def web_cover(game):
+    body = game.cover_file
+    if body.startswith(b"\xff\xd8\xff"):
+        kind = "image/jpeg"
+    elif body.startswith(b"\x89PNG\r\n\x1a\n"):
+        kind = "image/png"
+    else:
+        kind, body = "image/bmp", bgra_to_bmp(game.cover)
+    return kind, body, f"{zlib.crc32(body):08x}"
 
 
 def game_to_dict(game, metadata, cheats_by_title=None):
@@ -62,6 +74,7 @@ def game_to_dict(game, metadata, cheats_by_title=None):
         "summary": info.summary,
         "sources": list(info.sources),
         "has_cover": bool(game.cover),
+        "cover_version": web_cover(game)[2] if game.cover else "",
         "override": override,
     }
 
@@ -374,7 +387,6 @@ let GAMES = [];
 let IGDB_OK = false;
 let FILTER_MODE = 'all';
 let CURRENT = null;
-let COVER_BUST = Date.now();
 
 function toast(msg, ms=3400){
   const el = document.getElementById('toast');
@@ -507,7 +519,7 @@ function renderGrid(){
       thumb = document.createElement('img');
       thumb.className = 'thumb';
       thumb.loading = 'lazy';
-      thumb.src = `/api/cover/${g.volume}?v=${COVER_BUST}`;
+      thumb.src = `/api/cover/${g.volume}?v=${g.cover_version}`;
       thumb.alt = '';
     } else {
       thumb = document.createElement('div');
@@ -578,7 +590,7 @@ function openModal(g){
   document.getElementById('mXbe').textContent = `XBE: ${g.xbe_title} • ID ${g.title_id}`;
   document.getElementById('mSources').textContent = `Sources: ${g.sources.join(', ') || 'none'}`;
   const img = document.getElementById('mCover');
-  img.src = g.has_cover ? `/api/cover/${g.volume}?v=${COVER_BUST}` : '';
+  img.src = g.has_cover ? `/api/cover/${g.volume}?v=${g.cover_version}` : '';
   img.style.visibility = g.has_cover ? 'visible' : 'hidden';
 
   const ov = g.override || {};
@@ -781,7 +793,6 @@ async function applyIgdbMatch(igdbId){
     });
     const data = await r.json();
     if(!r.ok) throw new Error(data.error || 'Failed to apply match');
-    COVER_BUST = Date.now();
     await loadGames();
     const updated = GAMES.find(x => x.volume === CURRENT.volume);
     if(updated) openModal(updated);
@@ -834,7 +845,6 @@ async function saveManual(){
     });
     const data = await r.json();
     if(!r.ok) throw new Error(data.error || 'Save failed');
-    COVER_BUST = Date.now();
     await loadGames();
     const updated = GAMES.find(x => x.volume === CURRENT.volume);
     if(updated) openModal(updated);
@@ -852,7 +862,6 @@ async function resetOverride(){
     const r = await fetch(`/api/games/${CURRENT.volume}/override`, {method: 'DELETE'});
     const data = await r.json();
     if(!r.ok) throw new Error(data.error || 'Reset failed');
-    COVER_BUST = Date.now();
     await loadGames();
     const updated = GAMES.find(x => x.volume === CURRENT.volume);
     if(updated) openModal(updated);
@@ -869,7 +878,6 @@ async function rescanLibrary(){
     const r = await fetch('/api/rescan', {method: 'POST'});
     const data = await r.json();
     if(!r.ok) throw new Error(data.error || 'Rescan failed');
-    COVER_BUST = Date.now();
     await loadGames();
     toast(data.deferred ? 'Game is active — rescan deferred' : `Library rescanned (${data.games} games)`);
   } catch(e){
@@ -921,11 +929,11 @@ def make_handler(get_games, metadata, reload_library, activity, log=None, teleme
         def log_message(self, fmt, *args):
             pass
 
-        def _send(self, status, content_type, body):
+        def _send(self, status, content_type, body, cache="no-store"):
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache)
             self.end_headers()
             self.wfile.write(body)
 
@@ -1030,11 +1038,12 @@ def make_handler(get_games, metadata, reload_library, activity, log=None, teleme
                 if game is None or not game.cover:
                     self._send(HTTPStatus.NOT_FOUND, "text/plain", b"no cover")
                     return
-                bmp = bgra_to_bmp(game.cover)
-                if not bmp:
+                kind, body, version = web_cover(game)
+                if not body:
                     self._send(HTTPStatus.NOT_FOUND, "text/plain", b"invalid cover")
                     return
-                self._send(HTTPStatus.OK, "image/bmp", bmp)
+                current = parsed.query == f"v={version}"
+                self._send(HTTPStatus.OK, kind, body, "public, max-age=31536000, immutable" if current else "no-store")
                 return
             if path == "/api/igdb/search":
                 if not metadata or not metadata.igdb_credentials or metadata.offline:

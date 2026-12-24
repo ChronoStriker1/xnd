@@ -4,6 +4,7 @@ import struct
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -86,6 +87,40 @@ class WebUITest(unittest.TestCase):
         self.assertEqual(bmp[:2], b"BM")
         width, height = struct.unpack_from("<ii", bmp, 18)
         self.assertEqual((width, height), (library.COVER_WIDTH, -library.COVER_HEIGHT))
+
+    def cover(self, path):
+        with urllib.request.urlopen(self.base + path, timeout=5) as resp:
+            return resp.headers["Content-Type"], resp.headers["Cache-Control"], resp.read()
+
+    def cover_versions(self):
+        return [g["cover_version"] for g in json.loads(self.req("GET", "/api/games")[2])["games"]]
+
+    def upload_cover(self, image):
+        pixels = b"\x11\x22\x33\xff" * (192 * 272)
+        with unittest.mock.patch.object(library, "cover_pixels", return_value=pixels):
+            self.req("POST", "/api/games/0/override", {"cover_base64": base64.b64encode(image).decode("ascii")})
+
+    def test_original_jpeg_and_png_covers_pass_through(self):
+        jpeg = b"\xff\xd8\xfforiginal"
+        self.upload_cover(jpeg)
+        self.assertEqual(self.cover_versions(), ["3e654e5c", ""])
+        permanent = "public, max-age=31536000, immutable"
+        self.assertEqual(self.cover("/api/cover/0?v=3e654e5c"), ("image/jpeg", permanent, jpeg))
+
+        png = b"\x89PNG\r\n\x1a\noriginal"
+        self.upload_cover(png)
+        self.assertEqual(self.cover_versions(), ["3a8a14f6", ""])
+        self.assertEqual(self.cover("/api/cover/0?v=3a8a14f6"), ("image/png", permanent, png))
+        for stale in ("/api/cover/0?v=3e654e5c", "/api/cover/0?v=", "/api/cover/0"):
+            self.assertEqual(self.cover(stale), ("image/png", "no-store", png))
+        self.assertEqual(self.volumes[nlserve.COVER_VOLUME].data, b"\x11\x22\x33\xff" * (192 * 272))
+
+    def test_other_and_oversized_covers_fall_back_to_bmp(self):
+        for image in (b"RIFF\x04\x00\x00\x00WEBP", b"\xff\xd8\xff" + bytes(300000), b"\x89PNG but not really"):
+            self.upload_cover(image)
+            ctype, cache, body = self.cover("/api/cover/0?v=" + self.cover_versions()[0])
+            self.assertEqual((ctype, cache), ("image/bmp", "public, max-age=31536000, immutable"))
+            self.assertEqual((body[:2], len(body), body[54:58]), (b"BM", 208950, b"\x11\x22\x33\xff"))
 
     def test_igdb_search_override_and_delete(self):
         status, _, body = self.req("GET", "/api/igdb/search?q=Dead+or+Alive+2")
