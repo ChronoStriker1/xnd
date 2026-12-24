@@ -105,6 +105,14 @@ class VirtualDiscTest(unittest.TestCase):
             finally:
                 fdisc.close()
 
+    def test_listing_directories_keeps_tables_in_file_order(self):
+        disc = xdvdfs.VirtualDisc([("b/x", 1, 0), ("a/y", 1, 1)], lambda at, n: bytes(n),
+                                  directories=["a", "b", "c"])
+        self.assertEqual(lookup(disc.read, "b"), (34, 2048))
+        self.assertEqual(lookup(disc.read, "a"), (35, 2048))
+        self.assertEqual(lookup(disc.read, "c"), (0, 0))
+        self.assertEqual(lookup(disc.read, "b/x"), (36, 1))
+
 
 class ConvertTest(unittest.TestCase):
     def test_convert_and_verify_xiso(self):
@@ -114,6 +122,19 @@ class ConvertTest(unittest.TestCase):
             archive = Path(folder) / "game.zar"
             zar_convert.convert(image, archive, log=lambda *_: None)
             self.assertEqual(zar_convert.verify(image, archive), 1)
+
+    def test_convert_keeps_empty_directories(self):
+        source = xdvdfs.VirtualDisc([("default.xbe", 5, 0), ("media/a.txt", 3, 5)],
+                                    lambda at, n: b"XBEH!abc"[at:at + n],
+                                    directories=["empty", "media/sounds", "one/two/three"])
+        with tempfile.TemporaryDirectory() as folder:
+            image, archive = Path(folder) / "game.iso", Path(folder) / "game.zar"
+            image.write_bytes(source.read(0, source.size))
+            zar_convert.convert(image, archive, log=lambda *_: None)
+            self.assertEqual(zar_convert.verify(image, archive), 2)
+            disc = zar_convert.virtual_disc(zar_convert.zarchive.ZArchiveReader(archive))
+            for path in ("empty", "media/sounds", "one/two/three"):
+                self.assertEqual(lookup(disc.read, path), (0, 0))
 
 
 if __name__ == "__main__":

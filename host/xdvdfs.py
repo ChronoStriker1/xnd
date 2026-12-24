@@ -100,13 +100,6 @@ class VirtualDisc:
         """files: iterable of (path, size, source_offset) in the order to lay them out."""
         self.read_source = read_source
         root = _Dir("")
-        for path in directories:
-            parts = [p for p in path.split("/") if p]
-            directory = root
-            for part in parts:
-                directory = directory.children.setdefault(part.upper(), _Dir(part))
-                if not isinstance(directory, _Dir):
-                    raise ValueError(f"{path} conflicts with a file")
         ordered = []
         for path, size, source in files:
             *parents, name = [p for p in path.split("/") if p]
@@ -118,6 +111,13 @@ class VirtualDisc:
             node = _File(name, size, source)
             directory.children[name.upper()] = node
             ordered.append(node)
+        for path in directories:
+            parts = [p for p in path.split("/") if p]
+            directory = root
+            for part in parts:
+                directory = directory.children.setdefault(part.upper(), _Dir(part))
+                if not isinstance(directory, _Dir):
+                    raise ValueError(f"{path} conflicts with a file")
 
         dirs, queue = [], [root]
         while queue:
