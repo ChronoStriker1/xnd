@@ -116,6 +116,65 @@ class UdpTest(unittest.TestCase):
         self.assertEqual(status(nlserve.udp_replies(volumes, self.request(2, 4, 16, 0, volume=5))), 1)
         self.assertIsNone(nlserve.udp_replies(volumes, b"NLU1" + bytes(24)))
 
+    def test_damaged_zar_block_is_an_io_error(self):
+        import library
+        import zarchive
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "damaged.zar"
+            writer = zarchive.ZArchiveWriter(path)
+            writer.add_file("default.xbe", [bytes(65536)])
+            writer.close()
+            with path.open("r+b") as handle:
+                handle.write(bytes(8))
+            image = library.ArchiveDisc(path)
+            offset = image.size - 65536
+            reply, = nlserve.udp_replies({0: image}, struct.pack("<4sIIIQI", b"NLU2", 2, 7, 2048, offset, 0))
+            self.assertEqual(struct.unpack("<4sIiII", reply), (b"NLU2", 7, 3, 0, 2048))
+            status, body, reason = nlserve.handle_request(image, 2, 2048, offset, b"")
+            self.assertEqual((status, body), (3, b""))
+            self.assertIn("block 0 is damaged", reason)
+            self.assertEqual(len(image.archive.cache), 0)
+            self.assertFalse(image.archive.lock.locked())
+
+    def test_loop_answers_after_failed_reads_and_sends(self):
+        class BrokenImage:
+            size, kind, crc32 = 4096, 1, 0
+
+            def read(self, offset, length):
+                raise struct.error("bad table")
+
+        class FlakySocket:
+            def __init__(self, sock):
+                self.recvfrom = sock.recvfrom
+                self.sock = sock
+                self.failures = 1
+
+            def sendto(self, data, peer):
+                if self.failures:
+                    self.failures -= 1
+                    raise OSError("send failed")
+                self.sock.sendto(data, peer)
+
+        server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        server.bind(("127.0.0.1", 0))
+        client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        client.settimeout(5)
+        self.addCleanup(server.close)
+        self.addCleanup(client.close)
+        volumes = {0: nlserve.BytesImage(b"healthy"), 1: BrokenImage()}
+        records = []
+        for op, request_id, volume in ((1, 1, 0), (1, 2, 0), (2, 3, 1)):
+            client.sendto(self.request(op, request_id, 4 if op == 2 else 0, 0, volume), server.getsockname())
+        threading.Thread(target=nlserve.serve_udp, args=(FlakySocket(server), volumes, records.append, False),
+                         daemon=True).start()
+        self.assertEqual(struct.unpack_from("<4sIi", client.recv(2048)), (b"NLU2", 2, 0))
+        self.assertEqual(struct.unpack_from("<4sIi", client.recv(2048)), (b"NLU2", 3, 3))
+        client.sendto(self.request(2, 4, 7, 0), server.getsockname())
+        self.assertEqual(client.recv(2048)[20:], b"healthy")
+        errors = {r["event"]: r["error"] for r in records if "error" in r}
+        self.assertIn("send failed", errors["udp-failed"])
+        self.assertIn("bad table", errors["read-failed"])
+
     def test_only_newest_queued_read_per_peer_is_served(self):
         a, b = ("10.0.0.2", 1), ("10.0.0.3", 1)
         batch = [(self.request(2, 1, 16, 0), a), (self.request(3, 0, 5, 0) + b"trace", a),

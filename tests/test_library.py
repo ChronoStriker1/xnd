@@ -62,6 +62,7 @@ class LibraryTest(unittest.TestCase):
             image.write_bytes(data)
             zar_convert.convert(image, Path(folder) / "game.zar", log=lambda *_: None)
             disc, *cert = library.probe_image(Path(folder) / "game.zar")
+            self.assertEqual(len(disc.archive.cache), 0)
             self.assertEqual(cert, [0x41540001, "Touge R (JPN)", 7])
             xbe = data[35 * 2048:35 * 2048 + 0x400]
             import xdvdfs

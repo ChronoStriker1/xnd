@@ -81,6 +81,19 @@ class TestCCI(unittest.TestCase):
         lit_block = bytes([0xF0, 1]) + raw
         self.assertEqual(cci.lz4_decompress_block(lit_block, 16), raw)
 
+    def test_damaged_index_is_an_error_not_zeros(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "bad.cci"
+            write_cci_part(path, [bytes([n]) * 2048 for n in range(1, 5)])
+            good = path.read_bytes()
+            index = cci.CCI_HEADER.unpack(good[:32])[3]
+            for entry in (good[index:index + 4], struct.pack("<I", 1)):
+                path.write_bytes(good[:index + 4] + entry + good[index + 8:])
+                disc = cci.CCIDisc(path)
+                self.addCleanup(disc.close)
+                with self.assertRaises(ValueError):
+                    disc.read(0, 2048)
+
     def test_single_and_split_cci_probe_and_read(self):
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)

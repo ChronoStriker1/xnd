@@ -1,5 +1,6 @@
 """Read XDVDFS file trees and build XDVDFS disc images on the fly from a set of files."""
 
+from array import array
 import bisect
 from dataclasses import dataclass, field
 import struct
@@ -159,8 +160,9 @@ class VirtualDisc:
         extents += [(d.sector * SECTOR, d.table, None) for d in dirs if d.table]
         extents += [(n.sector * SECTOR, n.size, n.source) for n in ordered if n.size]
         extents.sort(key=lambda e: e[0])
-        self.starts = [e[0] for e in extents]
-        self.extents = extents
+        self.tables = b"".join(data for _, data, source in extents if source is None)
+        self.starts, self.sizes, self.sources = (
+            array("Q", [e[i] for e in extents if e[2] is not None]) for i in range(3))
 
     @staticmethod
     def _sorted(directory):
@@ -170,14 +172,15 @@ class VirtualDisc:
         if offset < 0 or offset + length > self.size:
             raise ValueError("read past the end of the virtual disc")
         out = bytearray(length)
+        start = VOLUME_SECTOR * SECTOR
+        lo, hi = max(start, offset), min(start + len(self.tables), offset + length)
+        if lo < hi:
+            out[lo - offset:hi - offset] = self.tables[lo - start:hi - start]
         index = max(bisect.bisect_right(self.starts, offset) - 1, 0)
-        while index < len(self.extents) and self.extents[index][0] < offset + length:
-            start, data, source = self.extents[index]
-            extent_length = data if source is not None else len(data)
-            lo, hi = max(start, offset), min(start + extent_length, offset + length)
+        while index < len(self.starts) and self.starts[index] < offset + length:
+            start = self.starts[index]
+            lo, hi = max(start, offset), min(start + self.sizes[index], offset + length)
             if lo < hi:
-                chunk = (self.read_source(source + lo - start, hi - lo) if source is not None
-                         else data[lo - start:hi - start])
-                out[lo - offset:hi - offset] = chunk
+                out[lo - offset:hi - offset] = self.read_source(self.sources[index] + lo - start, hi - lo)
             index += 1
         return bytes(out)
