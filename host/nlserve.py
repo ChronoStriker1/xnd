@@ -353,29 +353,46 @@ def superseded_reads(batch):
     return {i for i, (data, peer) in enumerate(batch) if is_read(data) and newest[peer] != i}
 
 
+def receive_waiting(sock, queue):
+    while len(queue) < 1024:
+        try:
+            queue.append(sock.recvfrom(2048, socket.MSG_DONTWAIT))
+        except BlockingIOError:
+            return
+
+
 def receive_batch(sock):
     batch = [sock.recvfrom(2048)]
-    while True:
-        try:
-            batch.append(sock.recvfrom(2048, socket.MSG_DONTWAIT))
-        except BlockingIOError:
-            return batch
+    receive_waiting(sock, batch)
+    return batch
+
+
+def queued_resends(queue, data, peer):
+    resends = []
+    for item in queue:
+        later, sender = item
+        if len(later) == UDP_REQUEST.size and UDP_REQUEST.unpack(later)[1] in (OP_INFO, OP_SET_PATCH):
+            break
+        if sender == peer and later[:8] + later[12:] == data[:8] + data[12:]:
+            resends.append(item)
+    return resends
 
 
 def serve_udp(sock, volumes, log, trace, refresh=None, patch_handler=None, activity=None):
+    queue = []
     while True:
-        batch = receive_batch(sock)
-        skip = superseded_reads(batch)
-        for index, (data, peer) in enumerate(batch):
-            if index in skip:
-                continue
+        queue = queue or receive_batch(sock)
+        skip = superseded_reads(queue)
+        queue = [item for index, item in enumerate(queue) if index not in skip]
+        for _ in range(len(queue)):
+            data, peer = queue.pop(0)
             try:
-                serve_datagram(sock, data, peer, volumes, log, trace, refresh, patch_handler, activity)
+                serve_datagram(sock, data, peer, volumes, log, trace, refresh, patch_handler, activity, queue)
             except Exception:
                 log({"event": "udp-failed", "peer": peer[0], "error": traceback.format_exc()})
 
 
-def serve_datagram(sock, data, peer, volumes, log, trace, refresh, patch_handler, activity):
+def serve_datagram(sock, data, peer, volumes, log, trace, refresh, patch_handler, activity, queue):
     telemetry = activity.get("telemetry") if isinstance(activity, dict) else None
     if len(data) > UDP_REQUEST.size and data[:4] == UDP_MAGIC and UDP_REQUEST.unpack_from(data)[1] == OP_LOG:
         value = UDP_REQUEST.unpack_from(data)[2]
@@ -397,9 +414,18 @@ def serve_datagram(sock, data, peer, volumes, log, trace, refresh, patch_handler
     if replies is None:
         log({"event": "udp-ignored", "peer": peer[0], "bytes": len(data)})
         return
+    resends = []
+    if is_read(data):
+        receive_waiting(sock, queue)
+        resends = queued_resends(queue, data, peer)
+    if resends:
+        data = resends[-1][0]
+        replies = [reply[:4] + data[8:12] + reply[8:] for reply in replies]
     _, op, request_id, length, offset, volume = UDP_REQUEST.unpack(data)
     for reply in replies:
         sock.sendto(reply, peer)
+    for item in resends:
+        queue.remove(item)
     status = UDP_HEADER.unpack_from(replies[0])[2]
     if telemetry is not None:
         telemetry.record_request(peer[0], op, volume, length, status)
