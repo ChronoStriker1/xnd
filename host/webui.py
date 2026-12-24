@@ -1215,8 +1215,12 @@ def make_handler(get_games, metadata, reload_library, activity, log=None, teleme
                 if game is None:
                     self._json(HTTPStatus.NOT_FOUND, {"error": "unknown volume"})
                     return
-                metadata.delete_override(game.path.name)
-                metadata.delete_override(game.serial)
+                try:
+                    metadata.delete_override(game.path.name)
+                    metadata.delete_override(game.serial)
+                except ValueError as exc:
+                    self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
                 if log:
                     log({"event": "override-deleted", "file": game.path.name})
                 games = reload_library()

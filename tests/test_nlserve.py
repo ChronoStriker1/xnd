@@ -200,6 +200,118 @@ class UdpTest(unittest.TestCase):
         with self.assertRaises(socket.timeout):
             client.recv(2048)
 
+    def answers_around_slow_read(self, before, during, volumes, patch_handler=None, activity=None, failures=0):
+        started, finish = threading.Event(), threading.Event()
+        read = volumes[0].read
+
+        def slow_read(offset, length):
+            started.set()
+            finish.wait(5)
+            return read(offset, length)
+
+        volumes[0].read = slow_read
+        server, *clients = (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(3))
+        for sock in (server, *clients):
+            self.addCleanup(sock.close)
+            sock.bind(("127.0.0.1", 0))
+            sock.settimeout(5)
+        server.settimeout(None)
+        pending = [OSError("send failed")] * failures
+
+        def sendto(data, peer):
+            if pending:
+                raise pending.pop()
+            server.sendto(data, peer)
+
+        def recvfrom(*args):
+            data, peer = server.recvfrom(*args)
+            if data == b"stop":
+                raise SystemExit
+            return data, peer
+
+        records = []
+        for client, data in before:
+            clients[client].sendto(data, server.getsockname())
+        flaky = types.SimpleNamespace(recvfrom=recvfrom, sendto=sendto)
+        thread = threading.Thread(target=nlserve.serve_udp, daemon=True,
+                                  args=(flaky, volumes, records.append, True, None, patch_handler, activity))
+        thread.start()
+        self.assertTrue(started.wait(5))
+        for client, data in (*during, (0, self.request(5, 99, 0, 0)), (1, self.request(5, 99, 0, 0))):
+            clients[client].sendto(data, server.getsockname())
+        finish.set()
+        answers = ([], [])
+        for client, got in zip(clients, answers):
+            while (reply := client.recv(2048))[4:8] != b"\x63\0\0\0":
+                got.append((*struct.unpack_from("<IiI", reply, 4), reply[20:]))
+        clients[0].sendto(b"stop", server.getsockname())
+        thread.join(5)
+        return *answers, records
+
+    def test_slow_read_is_answered_once_under_newest_id(self):
+        activity = {"telemetry": nlserve.Telemetry()}
+        trace = self.request(3, 0, 13, 0) + b"resend: offset"
+        console, _, records = self.answers_around_slow_read(
+            [(0, self.request(2, 1, 1500, 2))],
+            [(0, trace), (0, self.request(2, 2, 1500, 2)), (0, trace), (0, self.request(2, 3, 1500, 2))],
+            {0: nlserve.BytesImage(b"--" + b"a" * 1024 + b"b" * 476)}, activity=activity)
+        self.assertEqual(console, [(3, 0, 0, b"a" * 1024), (3, 0, 1024, b"b" * 476)])
+        self.assertEqual([r["id"] for r in records if r["event"] == "udp-request" and r["op"] == 2], [3])
+        self.assertEqual(len([r for r in records if r["event"] == "xbox-trace"]), 2)
+        seen = activity["telemetry"].snapshot()
+        self.assertEqual((seen["reads"], seen["bytes_served"], seen["resends"]), (1, 1500, 2))
+        self.assertTrue(activity["playing"])
+
+    def test_slow_read_leaves_other_ranges_and_consoles_alone(self):
+        for other, expected in ((self.request(2, 2, 3, 2), b"234"), (self.request(2, 2, 4, 3), b"3456"),
+                                (self.request(2, 2, 4, 2 + (1 << 32)), None), (self.request(2, 2, 4, 2, 1), b"cdef")):
+            with self.subTest(other=other):
+                console, neighbour, _ = self.answers_around_slow_read(
+                    [(0, self.request(2, 1, 4, 2))],
+                    [(1, self.request(2, 8, 4, 2)), (0, other), (1, self.request(2, 9, 4, 2))],
+                    {0: nlserve.BytesImage(b"0123456789"), 1: nlserve.BytesImage(b"abcdefgh")})
+                self.assertEqual(console, [(1, 0, 0, b"2345"), (2, 0, 0, expected) if expected else (2, 2, 0, b"")])
+                self.assertEqual(neighbour, [(9, 0, 0, b"2345")])
+
+    def test_patch_during_slow_read_forces_fresh_read(self):
+        first, patch, resend = self.request(2, 1, 4, 0), self.request(4, 2, 16, 1), self.request(2, 3, 4, 0)
+        for sender, before, during in ((0, [(0, first)], [(0, patch), (0, resend)]),
+                                       (1, [(0, first)], [(1, patch), (0, resend)]),
+                                       (1, [(0, first), (1, patch)], [(0, resend)])):
+            with self.subTest(sender=sender, before=len(before)):
+                def patch_handler(volumes, volume, mask):
+                    volumes[volume] = nlserve.BytesImage(b"BBBB")
+                    return volumes[volume]
+                *answers, _ = self.answers_around_slow_read(before, during, {0: nlserve.BytesImage(b"AAAA")},
+                                                            patch_handler)
+                self.assertEqual([a for a in answers[0] if a[0] != 2], [(1, 0, 0, b"AAAA"), (3, 0, 0, b"BBBB")])
+                self.assertEqual([a[:3] for a in answers[sender] if a[0] == 2], [(2, 0, 0)])
+
+    def test_slow_failed_read_leaves_the_resend_its_own_read(self):
+        good = nlserve.BytesImage(b"0123456789").read
+        for failures, last in ((1, (2, 0, 0, b"2345")), (2, (2, 3, 0, b""))):
+            with self.subTest(failures=failures):
+                pending = [OSError("transient")] * failures
+
+                def read(offset, length):
+                    if pending:
+                        raise pending.pop()
+                    return good(offset, length)
+
+                image = nlserve.BytesImage(b"0123456789")
+                image.read = read
+                console, _, records = self.answers_around_slow_read(
+                    [(0, self.request(2, 1, 4, 2))], [(0, self.request(2, 2, 4, 2))], {0: image})
+                self.assertEqual(console, [(1, 3, 0, b""), last])
+                self.assertEqual(len([r for r in records if r["event"] == "read-failed"]), failures)
+
+    def test_failed_send_keeps_the_queued_resend(self):
+        console, neighbour, records = self.answers_around_slow_read(
+            [(0, self.request(2, 1, 4, 2))], [(0, self.request(2, 2, 4, 2)), (1, self.request(2, 8, 4, 2))],
+            {0: nlserve.BytesImage(b"0123456789")}, failures=1)
+        self.assertEqual((console, neighbour), ([(2, 0, 0, b"2345")], [(8, 0, 0, b"2345")]))
+        self.assertEqual(len([r for r in records if r["event"] == "udp-failed"]), 1)
+
     def test_library_volumes(self):
         with tempfile.NamedTemporaryFile() as handle:
             handle.write(b"x" * 100 + b"game partition")

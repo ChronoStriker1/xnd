@@ -1,9 +1,14 @@
+import json
+import os
 import struct
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
 import library  # noqa: E402
@@ -201,6 +206,186 @@ class LibraryTest(unittest.TestCase):
             self.assertEqual([g.info.title for g in second], ["Halo: Combat Evolved", "OutRun2"])
             self.assertIs(second[1], first[1])
             self.assertIsNot(second[0], first[0])
+
+
+class OverridesFileTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.meta = library.Metadata(tmp.name, offline=True)
+        self.path = Path(tmp.name) / "overrides.json"
+
+    def write(self, text, mtime=1):
+        self.path.write_text(text)
+        os.utime(self.path, (mtime, mtime))
+
+    def same_stat(self):
+        real, first = Path.stat, self.path.stat()
+        return mock.patch.object(Path, "stat", lambda path, **kwargs: (
+            first if path == self.path else real(path, **kwargs)))
+
+    def test_file_is_parsed_once_until_it_changes(self):
+        for text, expected in (('{"a.iso": {"title": "One"}}', {"title": "One"}), ("{}", {})):
+            with self.subTest(text=text):
+                self.write(text)
+                with mock.patch.object(library.json, "loads", wraps=json.loads) as loads:
+                    for _ in range(5):
+                        self.assertEqual(self.meta.override_for("XX-001", "a.iso"), expected)
+                    self.assertEqual(loads.call_count, 1)
+
+    def test_filename_entry_wins_over_serial_entry(self):
+        self.write('{"XX-001": {"title": "Serial", "genre": "Racing"}, "a.iso": {"title": "File"}, "b.iso": "text"}')
+        self.assertEqual(self.meta.override_for("XX-001", "a.iso"), {"title": "File", "genre": "Racing"})
+        self.assertEqual(self.meta.override_for("XX-001", "b.iso"), {"title": "Serial", "genre": "Racing"})
+        self.assertEqual(self.meta.override_for("XX-002", "b.iso"), {})
+        self.assertEqual(self.meta.override_for("", None), {})
+
+    def test_caller_cannot_change_later_results(self):
+        self.write('{"XX-001": {"tags": ["x"]}, "a.iso": {"title": "One", "notes": ["y"]}}')
+        for _ in range(2):
+            override = self.meta.override_for("XX-001", "a.iso")
+            self.assertEqual(override, {"tags": ["x"], "title": "One", "notes": ["y"]})
+            override["title"] = "Changed"
+            override["tags"].append("changed")
+            override["notes"].append("changed")
+            overrides = self.meta.load_overrides()
+            self.assertEqual(overrides, {"XX-001": {"tags": ["x"]}, "a.iso": {"title": "One", "notes": ["y"]}})
+            overrides["a.iso"]["title"] = "Changed"
+            overrides["XX-001"]["tags"].append("changed")
+            overrides["b.iso"] = {"title": "Added"}
+        self.assertEqual(self.meta.override_for(None, "b.iso"), {})
+
+    def test_failed_write_changes_nothing(self):
+        self.meta.save_override("a.iso", {"title": "One"})
+        self.assertEqual(self.meta.override_for(None, "a.iso"), {"title": "One"})
+        for method in ("write_text", "replace"):
+            with self.subTest(method=method):
+                with mock.patch.object(Path, method, side_effect=OSError(28, "No space left on device")):
+                    with self.assertRaises(OSError):
+                        self.meta.save_override("a.iso", {"title": "Two"})
+                    with self.assertRaises(OSError):
+                        self.meta.save_override("b.iso", {"title": "Two"})
+                    with self.assertRaises(OSError):
+                        self.meta.delete_override("a.iso")
+                self.assertEqual(self.meta.override_for(None, "a.iso"), {"title": "One"})
+                self.assertEqual(self.meta.override_for(None, "b.iso"), {})
+                self.assertEqual(self.meta.load_overrides(), {"a.iso": {"title": "One"}})
+
+    def test_save_and_delete_are_seen_when_the_file_looks_the_same(self):
+        self.meta.save_override("a.iso", {"title": "One"})
+        self.assertEqual(self.meta.override_for(None, "a.iso"), {"title": "One"})
+        with self.same_stat():
+            self.meta.save_override("a.iso", {"title": "Two"})
+            self.assertEqual(self.meta.override_for(None, "a.iso"), {"title": "Two"})
+            self.meta.delete_override("a.iso")
+            self.assertEqual(self.meta.override_for(None, "a.iso"), {})
+
+    def test_save_and_delete_leave_a_file_they_cannot_read(self):
+        for bad in (b'{"a.iso": {"title": "One"},}', b'["a.iso"]', b"\xff\xfe{}"):
+            with self.subTest(bad=bad):
+                self.path.write_bytes(bad)
+                with self.assertRaisesRegex(ValueError, "left unchanged"):
+                    self.meta.save_override("b.iso", {"title": "Two"})
+                with self.assertRaisesRegex(ValueError, "left unchanged"):
+                    self.meta.delete_override("a.iso")
+                self.assertEqual(self.path.read_bytes(), bad)
+        self.write('{"a.iso": {"title": "One"}}')
+        with mock.patch.object(Path, "read_text", side_effect=OSError(24, "Too many open files")):
+            with self.assertRaisesRegex(ValueError, "Too many open files"):
+                self.meta.save_override("b.iso", {"title": "Two"})
+        self.assertEqual(self.meta.load_overrides(), {"a.iso": {"title": "One"}})
+
+    def test_save_replaces_an_empty_file(self):
+        self.write("")
+        self.meta.save_override("a.iso", {"title": "One"})
+        self.assertEqual(self.meta.load_overrides(), {"a.iso": {"title": "One"}})
+
+    def test_save_during_another_threads_read_is_not_lost(self):
+        self.meta.save_override("a.iso", {"title": "One"})
+        load = self.meta.load_overrides
+
+        def load_then_save():
+            data = load()
+            with mock.patch.object(self.meta, "load_overrides", load):
+                self.meta.save_override("a.iso", {"title": "Two"})
+            return data
+
+        with self.same_stat():
+            with mock.patch.object(self.meta, "load_overrides", load_then_save):
+                self.assertEqual(self.meta.override_for(None, "a.iso"), {"title": "One"})
+            self.assertEqual(self.meta.override_for(None, "a.iso"), {"title": "Two"})
+
+    def test_saves_and_deletes_at_the_same_time_keep_each_other(self):
+        self.meta.save_override("old.iso", {"title": "Old"})
+        read = self.meta._read_overrides
+        others = [threading.Thread(target=self.meta.save_override, args=("b.iso", {"title": "Two"})),
+                  threading.Thread(target=self.meta.delete_override, args=("old.iso",))]
+
+        def read_then_start_others():
+            data = read()
+            with mock.patch.object(self.meta, "_read_overrides", read):
+                for thread in others:
+                    thread.start()
+                    thread.join(0.2)
+            return data
+
+        with mock.patch.object(self.meta, "_read_overrides", read_then_start_others):
+            self.meta.save_override("a.iso", {"title": "One"})
+        for thread in others:
+            thread.join(5)
+        self.assertEqual(self.meta.load_overrides(), {"a.iso": {"title": "One"}, "b.iso": {"title": "Two"}})
+
+    def test_edit_outside_the_program_is_picked_up(self):
+        self.write('{"a.iso": {"title": "One"}}')
+        self.assertEqual(self.meta.override_for(None, "a.iso"), {"title": "One"})
+        self.write('{"a.iso": {"title": "Two"}}', mtime=2)
+        self.assertEqual(self.meta.override_for(None, "a.iso"), {"title": "Two"})
+        self.write('{"a.iso": {"title": "Three"}}', mtime=2)
+        self.assertEqual(self.meta.override_for(None, "a.iso"), {"title": "Three"})
+        replacement = self.path.with_name("edited.json")
+        replacement.write_text('{"a.iso": {"title": "Fours"}}')
+        os.utime(replacement, (2, 2))
+        replacement.replace(self.path)
+        self.assertEqual(self.meta.override_for(None, "a.iso"), {"title": "Fours"})
+        time.sleep(0.02)
+        self.write('{"a.iso": {"title": "Fives"}}', mtime=2)
+        self.assertEqual(self.meta.override_for(None, "a.iso"), {"title": "Fives"})
+        self.path.unlink()
+        self.assertEqual(self.meta.override_for(None, "a.iso"), {})
+
+    def test_bad_file_gives_no_overrides_until_it_is_repaired(self):
+        self.assertEqual(self.meta.load_overrides(), {})
+        self.assertEqual(self.meta.override_for(None, "a.iso"), {})
+        for bad in (b"", b"{", b'{"a.iso": {"title": "On', b'["a.iso"]', b"null", b"12", b"\xff\xfe{}"):
+            with self.subTest(bad=bad):
+                self.path.write_bytes(bad)
+                self.assertEqual(self.meta.load_overrides(), {})
+                self.assertEqual(self.meta.override_for(None, "a.iso"), {})
+                self.write('{"a.iso": {"title": "Repaired"}}')
+                self.assertEqual(self.meta.override_for(None, "a.iso"), {"title": "Repaired"})
+        self.path.unlink()
+        self.path.mkdir()
+        self.assertEqual(self.meta.load_overrides(), {})
+        self.assertEqual(self.meta.override_for(None, "a.iso"), {})
+        self.path.rmdir()
+        self.write('{"a.iso": {"title": "Repaired"}}')
+        self.assertEqual(self.meta.override_for(None, "a.iso"), {"title": "Repaired"})
+
+    def test_one_failed_read_is_not_remembered(self):
+        self.write('{"a.iso": {"title": "One"}}')
+        with mock.patch.object(Path, "read_text", side_effect=OSError(24, "Too many open files")):
+            self.assertEqual(self.meta.override_for(None, "a.iso"), {})
+        self.assertEqual(self.meta.override_for(None, "a.iso"), {"title": "One"})
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read every file")
+    def test_file_permissions_are_followed(self):
+        self.write('{"a.iso": {"title": "One"}}')
+        self.assertEqual(self.meta.override_for(None, "a.iso"), {"title": "One"})
+        time.sleep(0.02)
+        self.path.chmod(0)
+        self.assertEqual(self.meta.override_for(None, "a.iso"), {})
+        self.path.chmod(0o600)
+        self.assertEqual(self.meta.override_for(None, "a.iso"), {"title": "One"})
 
 
 if __name__ == "__main__":

@@ -131,6 +131,17 @@ class WebUITest(unittest.TestCase):
         games = json.loads(self.req("GET", "/api/games")[2])["games"]
         self.assertEqual(games[0]["title"], "Custom Title")
 
+    def test_damaged_overrides_file_is_reported_and_kept(self):
+        damaged = b'{"DOA1.iso": {"title": "Mine"},}'
+        (self.meta.overrides_path).write_bytes(damaged)
+        for method, payload in (("POST", {"title": "New"}), ("DELETE", None)):
+            with self.subTest(method=method):
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    self.req(method, "/api/games/0/override", payload)
+                self.assertEqual(ctx.exception.code, 400)
+                self.assertIn("left unchanged", json.loads(ctx.exception.read())["error"])
+                self.assertEqual((self.meta.overrides_path).read_bytes(), damaged)
+
     def test_bad_inputs_rejected(self):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             self.req("POST", "/api/games/999/override", {"title": "Nope"})
