@@ -53,8 +53,9 @@ def convert(image, output, log=print):
 
 
 def virtual_disc(reader):
+    dirs = [p for p, n in reader.walk() if not n.is_file]
     files = sorted(((p, n.size, n.offset) for p, n in reader.walk() if n.is_file), key=lambda f: f[2])
-    return xdvdfs.VirtualDisc(files, reader.read)
+    return xdvdfs.VirtualDisc(files, reader.read, directories=dirs)
 
 
 def digest(read, start, size):
