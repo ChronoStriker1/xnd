@@ -415,7 +415,8 @@ def serve_datagram(sock, data, peer, volumes, log, trace, refresh, patch_handler
         log({"event": "udp-ignored", "peer": peer[0], "bytes": len(data)})
         return
     resends = []
-    if is_read(data):
+    status = UDP_HEADER.unpack_from(replies[0])[2]
+    if is_read(data) and status == OK:
         receive_waiting(sock, queue)
         resends = queued_resends(queue, data, peer)
     if resends:
@@ -426,7 +427,6 @@ def serve_datagram(sock, data, peer, volumes, log, trace, refresh, patch_handler
         sock.sendto(reply, peer)
     for item in resends:
         queue.remove(item)
-    status = UDP_HEADER.unpack_from(replies[0])[2]
     if telemetry is not None:
         telemetry.record_request(peer[0], op, volume, length, status)
     if status != OK:

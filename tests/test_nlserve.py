@@ -287,14 +287,23 @@ class UdpTest(unittest.TestCase):
                 self.assertEqual([a for a in answers[0] if a[0] != 2], [(1, 0, 0, b"AAAA"), (3, 0, 0, b"BBBB")])
                 self.assertEqual([a[:3] for a in answers[sender] if a[0] == 2], [(2, 0, 0)])
 
-    def test_slow_failed_read_reports_error_under_newest_id(self):
-        image = nlserve.BytesImage(b"0123456789")
-        image.read = lambda offset, length: struct.unpack("<I", b"")
-        console, _, records = self.answers_around_slow_read(
-            [(0, self.request(2, 1, 4, 2))], [(0, self.request(2, 2, 4, 2))], {0: image})
-        self.assertEqual(console, [(2, 3, 0, b"")])
-        self.assertEqual([r["id"] for r in records if r["event"] == "udp-error"], [2])
-        self.assertEqual(len([r for r in records if r["event"] == "read-failed"]), 1)
+    def test_slow_failed_read_leaves_the_resend_its_own_read(self):
+        good = nlserve.BytesImage(b"0123456789").read
+        for failures, last in ((1, (2, 0, 0, b"2345")), (2, (2, 3, 0, b""))):
+            with self.subTest(failures=failures):
+                pending = [OSError("transient")] * failures
+
+                def read(offset, length):
+                    if pending:
+                        raise pending.pop()
+                    return good(offset, length)
+
+                image = nlserve.BytesImage(b"0123456789")
+                image.read = read
+                console, _, records = self.answers_around_slow_read(
+                    [(0, self.request(2, 1, 4, 2))], [(0, self.request(2, 2, 4, 2))], {0: image})
+                self.assertEqual(console, [(1, 3, 0, b""), last])
+                self.assertEqual(len([r for r in records if r["event"] == "read-failed"]), failures)
 
     def test_failed_send_keeps_the_queued_resend(self):
         console, neighbour, records = self.answers_around_slow_read(

@@ -80,7 +80,7 @@ Each reply datagram starts with a 20-byte header:
 
 A successful `READ` is answered with one datagram per 1024-byte chunk, the last one possibly shorter. An error is one datagram with no payload. The `INFO` reply is one datagram carrying the 16-byte `INFO` payload.
 
-The client tracks which chunks arrived. If the range is incomplete after a timeout, it repeats the request under a new ID and discards late replies to the old one. The server keeps no state, so a repeated request is harmless. A read succeeds only when every chunk has arrived. It fails with an error after 30 seconds without completion.
+The client tracks which chunks arrived. If the range is incomplete after a timeout, it repeats the request under a new ID and discards late replies to the old one. The server keeps no state, so a repeated request is harmless. When a successful `READ` was repeated while the server read the image, the server may answer only the newest repeat. A failed `READ` is answered under its own ID, and a repeat gets a fresh attempt. A read succeeds only when every chunk has arrived. It fails with an error after 30 seconds without completion.
 
 ## Catalog
 
