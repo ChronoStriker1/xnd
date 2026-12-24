@@ -1,4 +1,5 @@
 import base64
+import gzip
 import json
 import struct
 import sys
@@ -121,6 +122,23 @@ class WebUITest(unittest.TestCase):
             ctype, cache, body = self.cover("/api/cover/0?v=" + self.cover_versions()[0])
             self.assertEqual((ctype, cache), ("image/bmp", "public, max-age=31536000, immutable"))
             self.assertEqual((body[:2], len(body), body[54:58]), (b"BM", 208950, b"\x11\x22\x33\xff"))
+
+    def test_gzip_only_when_accepted(self):
+        self.upload_cover(b"\xff\xd8\xff" + bytes(2000))
+        for path, vary in (("/", "Accept-Encoding"), ("/api/games", "Accept-Encoding"), ("/api/cover/0", None)):
+            plain = self.req("GET", path)[2]
+            for accept, expected in (("gzip, deflate, br", "gzip"), ("br;q=1.0, GZIP;q=0.5", "gzip"),
+                                     ("gzip;q=0", None), ("gzip; q=0.000, br", None), ("br", None), ("", None)):
+                with self.subTest(path=path, accept=accept):
+                    request = urllib.request.Request(self.base + path, headers={"Accept-Encoding": accept})
+                    with urllib.request.urlopen(request, timeout=5) as resp:
+                        body = resp.read()
+                        self.assertEqual(resp.headers["Vary"], vary)
+                        self.assertEqual(resp.headers["Content-Encoding"], expected if vary else None)
+                    if vary and expected:
+                        self.assertLess(len(body), len(plain))
+                        body = gzip.decompress(body)
+                    self.assertEqual(body, plain)
 
     def test_igdb_search_override_and_delete(self):
         status, _, body = self.req("GET", "/api/igdb/search?q=Dead+or+Alive+2")

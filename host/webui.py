@@ -1,6 +1,7 @@
 """Lightweight dependency-free Web UI and JSON API for XND library, telemetry, cheats, and metadata."""
 
 import base64
+import gzip
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -34,6 +35,14 @@ def bgra_to_bmp(bgra, width=library.COVER_WIDTH, height=library.COVER_HEIGHT):
         40, width, -height, 1, 32, 0, len(bgra), 2835, 2835, 0, 0,
     )
     return header + bgra
+
+
+def accepts_gzip(header):
+    for item in header.lower().split(","):
+        coding, _, weight = item.partition(";")
+        if coding.strip() == "gzip":
+            return not re.fullmatch(r"\s*q\s*=\s*0(\.0*)?\s*", weight)
+    return False
 
 
 def web_cover(game):
@@ -937,7 +946,15 @@ def make_handler(get_games, metadata, reload_library, activity, log=None, teleme
             pass
 
         def _send(self, status, content_type, body, cache="no-store"):
+            text = not content_type.startswith("image/")
+            packed = text and len(body) > 1024 and accepts_gzip(self.headers.get("Accept-Encoding", ""))
+            if packed:
+                body = gzip.compress(body, 1)
             self.send_response(status)
+            if text:
+                self.send_header("Vary", "Accept-Encoding")
+            if packed:
+                self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", cache)
