@@ -1,6 +1,7 @@
 """Index a folder of Xbox disc images and attach game information to each one."""
 
 import bisect
+import copy
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -10,6 +11,7 @@ import re
 import shutil
 import struct
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -404,6 +406,9 @@ class Metadata:
         self.offline = offline
         self._gamedb = None
         self._igdb_token = None
+        self._overrides = (None, {})
+        self._overrides_written = None
+        self._overrides_lock = threading.Lock()
 
     def fetch(self, url, target, data=None, headers=None, cache_miss=False):
         if target.exists():
@@ -541,14 +546,23 @@ class Metadata:
     def overrides_path(self):
         return self.cache / "overrides.json"
 
-    def load_overrides(self):
-        path = self.overrides_path
-        if not path.is_file():
-            return {}
+    def _read_overrides(self):
         try:
-            data = json.loads(path.read_text())
-            return data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
+            content = self.overrides_path.read_text()
+            data = json.loads(content) if content.strip() else {}
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as error:
+            reason = getattr(error, "strerror", None) or error
+            raise ValueError(f"overrides.json was left unchanged because it cannot be read: {reason}") from error
+        if not isinstance(data, dict):
+            raise ValueError("overrides.json was left unchanged because it does not hold a JSON object")
+        return data
+
+    def load_overrides(self):
+        try:
+            return self._read_overrides()
+        except ValueError:
             return {}
 
     def _write_overrides(self, data):
@@ -557,14 +571,28 @@ class Metadata:
         partial = path.with_name(path.name + ".part")
         partial.write_text(json.dumps(data, indent=2, sort_keys=True))
         partial.replace(path)
+        self._overrides_written = object()
+
+    def _kept_overrides(self):
+        try:
+            st = self.overrides_path.stat()
+        except OSError:
+            return {}
+        key = (self._overrides_written, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+        kept = self._overrides
+        if kept[0] != key:
+            kept = (key, self.load_overrides())
+            if kept[1] or st.st_size <= len("{}"):
+                self._overrides = kept
+        return kept[1]
 
     def override_for(self, serial, filename=None):
-        overrides = self.load_overrides()
+        overrides = self._kept_overrides()
         merged = {}
         if serial and isinstance(overrides.get(serial), dict):
-            merged.update(overrides[serial])
+            merged.update(copy.deepcopy(overrides[serial]))
         if filename and isinstance(overrides.get(filename), dict):
-            merged.update(overrides[filename])
+            merged.update(copy.deepcopy(overrides[filename]))
         return merged
 
     def save_override(self, key, entry):
@@ -582,29 +610,31 @@ class Metadata:
                 cleaned[field_name] = val.strip()
         if isinstance(entry.get("cover_file"), str) and entry["cover_file"].strip():
             cleaned["cover_file"] = Path(entry["cover_file"]).name
-        overrides = self.load_overrides()
-        if cleaned:
-            overrides[key] = cleaned
-        else:
-            overrides.pop(key, None)
-        self._write_overrides(overrides)
+        with self._overrides_lock:
+            overrides = self._read_overrides()
+            if cleaned:
+                overrides[key] = cleaned
+            else:
+                overrides.pop(key, None)
+            self._write_overrides(overrides)
         return cleaned
 
     def delete_override(self, key):
-        overrides = self.load_overrides()
-        old = overrides.pop(key, None)
-        self._write_overrides(overrides)
-        if isinstance(old, dict) and old.get("cover_file"):
-            still_used = any(
-                isinstance(v, dict) and v.get("cover_file") == old["cover_file"]
-                for v in overrides.values()
-            )
-            if not still_used:
-                cover_path = self.cache / "custom-covers" / Path(old["cover_file"]).name
-                try:
-                    cover_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+        with self._overrides_lock:
+            overrides = self._read_overrides()
+            old = overrides.pop(key, None)
+            self._write_overrides(overrides)
+            if isinstance(old, dict) and old.get("cover_file"):
+                still_used = any(
+                    isinstance(v, dict) and v.get("cover_file") == old["cover_file"]
+                    for v in overrides.values()
+                )
+                if not still_used:
+                    cover_path = self.cache / "custom-covers" / Path(old["cover_file"]).name
+                    try:
+                        cover_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         return old is not None
 
     def save_custom_cover(self, key, image_bytes):
