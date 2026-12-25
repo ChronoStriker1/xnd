@@ -193,6 +193,7 @@ typedef struct {
     int recent_count;
     uint32_t vnic_off[MAX_FAVORITES];
     int vnic_off_count;
+    bool global_vnic_off;
     uint32_t last_title_id;
 
     cheat_mask_entry_t cheat_masks[MAX_CHEAT_MASKS];
@@ -1618,7 +1619,7 @@ static void render_info_overlay(menu_t *m)
         ty += draw_text(m, m->small, line, tx, ty, DIM, tw) + 2;
     }
     int active_cheats = count_bits(get_cheat_mask(m, g->title_id));
-    bool vnic_off = is_vnic_disabled(m, g->title_id);
+    bool vnic_off = m->global_vnic_off || is_vnic_disabled(m, g->title_id);
     if (active_cheats > 0 || vnic_off) {
         snprintf(line, sizeof line, "Serial: %s  •  Cheats: %d (Y)  •  VNIC: %s",
                  g->serial[0] ? g->serial : "-", active_cheats, vnic_off ? "Shield" : "On");
@@ -1725,6 +1726,8 @@ static void render_options_overlay(menu_t *m)
             game_record_t *g = selected_game(m);
             if (!g) {
                 snprintf(val, sizeof val, "-");
+            } else if (m->global_vnic_off) {
+                snprintf(val, sizeof val, "Off (netlaunch.txt)");
             } else {
                 snprintf(val, sizeof val, "< %s >", is_vnic_disabled(m, g->title_id) ? "Off (Shield)" : "On");
             }
@@ -1772,7 +1775,7 @@ static void render_options_overlay(menu_t *m)
             int vw = text_width(m->small, val);
             SDL_Color vc = ((i == OPT_CHEATS && strstr(val, "active")) ||
                             (i == OPT_SEARCH && m->search[0]) ||
-                            (i == OPT_VNIC && strstr(val, "Shield")))
+                            (i == OPT_VNIC && strstr(val, "Off")))
                                ? GOLD
                                : (sel ? ACCENT : DIM);
             draw_text(m, m->small, val, x + w - 24 - vw, ry + 3, vc, vw + 4);
@@ -2297,6 +2300,10 @@ static bool adjust_option(menu_t *m, int dir, bool is_activate, int *want_exit, 
         return false;
     case OPT_VNIC:
         if (cur) {
+            if (m->global_vnic_off) {
+                snprintf(m->status, sizeof m->status, "Virtual NIC disabled globally in netlaunch.txt");
+                return true;
+            }
             toggle_vnic_disabled(m, cur->title_id);
             save_state(m);
             snprintf(m->status, sizeof m->status, "Virtual NIC %s for %s",
@@ -2421,6 +2428,7 @@ menu_choice_t run_menu(netdisk_t *module, const char *server, uint32_t *volume, 
     menu_t m = {
         .module = module,
         .timeout_s = module->game_timeout_ms / 1000,
+        .global_vnic_off = vnic_disabled && *vnic_disabled != 0,
     };
     if (server && server[0]) {
         strncpy(m.server, server, sizeof m.server - 1);
@@ -2565,7 +2573,7 @@ menu_choice_t run_menu(netdisk_t *module, const char *server, uint32_t *volume, 
                                 *patch_mask = mask;
                             }
                             if (vnic_disabled) {
-                                *vnic_disabled = is_vnic_disabled(&m, g->title_id) ? 1u : 0u;
+                                *vnic_disabled = (m.global_vnic_off || is_vnic_disabled(&m, g->title_id)) ? 1u : 0u;
                             }
                             if (mask) {
                                 snprintf(m.status, sizeof m.status, "Applying cheats for %s...", g->title);
