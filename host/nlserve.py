@@ -145,7 +145,7 @@ class Telemetry:
                     "title_id": f"{game.title_id:08X}",
                     "serial": game.serial,
                     "file": game.path.name,
-                    "format": getattr(game, "format", "ISO"),
+                    "format": game.format,
                     "has_cover": bool(game.cover),
                 }
             idle_sec = round(now - self.last_seen, 1) if self.last_seen else None
@@ -198,18 +198,16 @@ class PatternImage:
 class FileImage:
     kind = KIND_FILE
 
-    def __init__(self, path, offset=0, size=None, checksum=True):
+    def __init__(self, path):
         self.path = path
-        self.offset = offset
-        self.size = path.stat().st_size - offset if size is None else size
+        self.size = path.stat().st_size
         self.crc32 = 0
-        if checksum:
-            for at in range(0, self.size, 1 << 20):
-                self.crc32 = zlib.crc32(self.read(at, min(1 << 20, self.size - at)), self.crc32)
+        for at in range(0, self.size, 1 << 20):
+            self.crc32 = zlib.crc32(self.read(at, min(1 << 20, self.size - at)), self.crc32)
 
     def read(self, offset, length):
         with self.path.open("rb") as handle:
-            data = os.pread(handle.fileno(), length, self.offset + offset)
+            data = os.pread(handle.fileno(), length, offset)
         if len(data) != length:
             raise OSError(f"short read: {len(data)} of {length} bytes")
         return data
@@ -228,10 +226,6 @@ class BytesImage:
 
     def read(self, offset, length):
         return self.data[offset:offset + length]
-
-
-def single_volume(image):
-    return {0: image}
 
 
 def library_volumes(games, catalog_bytes, cheats_by_title=None):
@@ -532,7 +526,7 @@ def make_library_controllers(folders, metadata, log, cheat_folders=(), min_refre
     import library
 
     lock = threading.Lock()
-    overrides_path = getattr(metadata, "overrides_path", None)
+    overrides_path = metadata.overrides_path
     state = {
         "sig": None,
         "games": [],
@@ -552,8 +546,7 @@ def make_library_controllers(folders, metadata, log, cheat_folders=(), min_refre
             if is_playing(activity):
                 log({"event": "library-reload-deferred", "reason": "game-active"})
                 return None
-            cache = getattr(metadata, "cache", None)
-            library.assign_volumes(games, cache / "volumes.json" if cache else None)
+            library.assign_volumes(games, metadata.cache / "volumes.json")
             new_vols = library_volumes(games, library.catalog(games, by_title), by_title)
             stale = [k for k in list(volumes.keys()) if k not in new_vols]
             volumes.update(new_vols)
@@ -638,22 +631,6 @@ def make_async_refresher(refresh, log=None):
     return trigger
 
 
-def make_library_refresher(folders, metadata, log, initial_sig):
-    _, refresh, _ = make_library_controllers(folders, metadata, log)
-    # Seed initial signature so first call with unchanged folder returns False.
-    import library
-    state = {"sig": initial_sig}
-
-    def wrapped(volumes):
-        sig = library_signature(folders, library.image_files)
-        if sig == state["sig"]:
-            return False
-        state["sig"] = sig
-        return refresh(volumes)
-
-    return wrapped
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
@@ -707,7 +684,7 @@ def main(argv=None):
                 summary["web_port"] = web_server.server_address[1]
         else:
             server.image = FileImage(args.image) if args.image else PatternImage(args.pattern)
-            volumes = single_volume(server.image)
+            volumes = {0: server.image}
             summary = {"size": server.image.size, "kind": server.image.kind, "crc32": f"{server.image.crc32:08x}"}
         udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         udp.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)

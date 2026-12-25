@@ -60,7 +60,7 @@ class WebUITest(unittest.TestCase):
         self.load_into.get_games()[0].cover = b"\x11\x22\x33\xff" * (library.COVER_WIDTH * library.COVER_HEIGHT)
         self.server = webui.start_web_server(
             "127.0.0.1", 0, self.load_into.get_games, self.meta,
-            lambda: self.load_into(self.volumes), activity=self.activity)
+            lambda: self.load_into(self.volumes), nlserve.Telemetry(), activity=self.activity)
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"

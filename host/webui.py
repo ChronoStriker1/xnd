@@ -11,7 +11,6 @@ import re
 import struct
 import threading
 import time
-import urllib.error
 import urllib.parse
 import zlib
 
@@ -64,7 +63,7 @@ def web_cover(game):
 def game_to_dict(game, metadata, cheats_by_title=None):
     info = game.info
     override = metadata.override_for(game.serial, game.path.name) if metadata else {}
-    fmt = getattr(game, "format", "ISO")
+    fmt = game.format
     cheat_list = cheats_by_title.get(game.title_id, []) if cheats_by_title else []
     return {
         "volume": game.volume,
@@ -73,9 +72,9 @@ def game_to_dict(game, metadata, cheats_by_title=None):
         "file": game.path.name,
         "format": fmt,
         "convertible": fmt == "ISO",
-        "disc_group": getattr(game, "disc_group", ""),
-        "disc_num": getattr(game, "disc_num", 0),
-        "disc_total": getattr(game, "disc_total", 0),
+        "disc_group": game.disc_group,
+        "disc_num": game.disc_num,
+        "disc_total": game.disc_total,
         "cheat_count": len(cheat_list),
         "xbe_title": game.xbe_title,
         "size": game.size,
@@ -119,7 +118,7 @@ class _ConvertManager:
             return dict(self._state)
 
     def start(self, game):
-        if getattr(game, "format", "") != "ISO" or not game.path.is_file():
+        if game.format != "ISO" or not game.path.is_file():
             raise ValueError("only .iso/.xiso files can be converted to .zar")
         with self._lock:
             if self._state["running"]:
@@ -682,16 +681,22 @@ async function loadCheatsForCurrent(){
   }
 }
 
+async function api(method, path, body, fallback){
+  const opts = {method};
+  if(body !== null){
+    opts.headers = {'Content-Type': 'application/json'};
+    opts.body = JSON.stringify(body);
+  }
+  const r = await fetch(path, opts);
+  const data = await r.json();
+  if(!r.ok) throw new Error(data.error || fallback);
+  return data;
+}
+
 async function saveCheatJson(){
   if(!CURRENT) return;
   try{
-    const r = await fetch(`/api/cheats/${CURRENT.title_id}`, {
-      method:'POST',
-      headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({json: document.getElementById('fCheatJson').value}),
-    });
-    const data = await r.json();
-    if(!r.ok) throw new Error(data.error || 'Save failed');
+    await api('POST', `/api/cheats/${CURRENT.title_id}`, {json: document.getElementById('fCheatJson').value}, 'Save failed');
     await loadGames();
     await loadCheatsForCurrent();
     toast('Cheat JSON saved and library refreshed!');
@@ -701,9 +706,7 @@ async function saveCheatJson(){
 async function deleteCheatJson(){
   if(!CURRENT) return;
   try{
-    const r = await fetch(`/api/cheats/${CURRENT.title_id}`, {method:'DELETE'});
-    const data = await r.json();
-    if(!r.ok) throw new Error(data.error || 'Delete failed');
+    await api('DELETE', `/api/cheats/${CURRENT.title_id}`, null, 'Delete failed');
     await loadGames();
     await loadCheatsForCurrent();
     toast('Cheat JSON deleted');
@@ -716,13 +719,7 @@ async function uploadPatch(){
   if(!inp.files || !inp.files[0]) return toast('Choose an .ips or .bps file first');
   try{
     const b64 = await fileToBase64(inp.files[0]);
-    const r = await fetch(`/api/cheats/${CURRENT.title_id}`, {
-      method:'POST',
-      headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({patch_name: inp.files[0].name, patch_base64: b64}),
-    });
-    const data = await r.json();
-    if(!r.ok) throw new Error(data.error || 'Upload failed');
+    await api('POST', `/api/cheats/${CURRENT.title_id}`, {patch_name: inp.files[0].name, patch_base64: b64}, 'Upload failed');
     inp.value = '';
     await loadGames();
     await loadCheatsForCurrent();
@@ -733,9 +730,7 @@ async function uploadPatch(){
 async function deletePatchFile(fname){
   if(!CURRENT) return;
   try{
-    const r = await fetch(`/api/cheats/${CURRENT.title_id}?file=${encodeURIComponent(fname)}`, {method:'DELETE'});
-    const data = await r.json();
-    if(!r.ok) throw new Error(data.error || 'Delete failed');
+    await api('DELETE', `/api/cheats/${CURRENT.title_id}?file=${encodeURIComponent(fname)}`, null, 'Delete failed');
     await loadGames();
     await loadCheatsForCurrent();
     toast(`Deleted ${fname}`);
@@ -745,13 +740,7 @@ async function deletePatchFile(fname){
 async function startConvert(){
   if(!CURRENT) return;
   try{
-    const r = await fetch('/api/convert', {
-      method:'POST',
-      headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({volume: CURRENT.volume}),
-    });
-    const data = await r.json();
-    if(!r.ok) throw new Error(data.error || 'Conversion failed');
+    const data = await api('POST', '/api/convert', {volume: CURRENT.volume}, 'Conversion failed');
     toast(`Started ISO → ZAR conversion to ${data.output}`);
     pollStatus();
   } catch(e){ toast('Error: ' + e.message, 5000); }
@@ -768,9 +757,7 @@ async function searchIgdb(){
   st.textContent = 'Searching IGDB…';
   box.innerHTML = '';
   try{
-    const r = await fetch(`/api/igdb/search?q=${encodeURIComponent(q)}&all_platforms=${all}`);
-    const data = await r.json();
-    if(!r.ok) throw new Error(data.error || 'Search failed');
+    const data = await api('GET', `/api/igdb/search?q=${encodeURIComponent(q)}&all_platforms=${all}`, null, 'Search failed');
     const items = data.results || [];
     st.textContent = items.length ? `${items.length} matches found:` : 'No matches found. Try shortening the query or checking "Search all platforms".';
     for(const item of items){
@@ -811,13 +798,7 @@ async function searchIgdb(){
 async function applyIgdbMatch(igdbId){
   if(!CURRENT) return;
   try{
-    const r = await fetch(`/api/games/${CURRENT.volume}/override`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({igdb_id: igdbId}),
-    });
-    const data = await r.json();
-    if(!r.ok) throw new Error(data.error || 'Failed to apply match');
+    const data = await api('POST', `/api/games/${CURRENT.volume}/override`, {igdb_id: igdbId}, 'Failed to apply match');
     await loadGames();
     const updated = GAMES.find(x => x.volume === CURRENT.volume);
     if(updated) openModal(updated);
@@ -863,13 +844,7 @@ async function saveManual(){
       if(fileInput.files[0].size > 5 * 1024 * 1024) throw new Error('Cover image exceeds 5 MB limit');
       payload.cover_base64 = await fileToBase64(fileInput.files[0]);
     }
-    const r = await fetch(`/api/games/${CURRENT.volume}/override`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(payload),
-    });
-    const data = await r.json();
-    if(!r.ok) throw new Error(data.error || 'Save failed');
+    const data = await api('POST', `/api/games/${CURRENT.volume}/override`, payload, 'Save failed');
     await loadGames();
     const updated = GAMES.find(x => x.volume === CURRENT.volume);
     if(updated) openModal(updated);
@@ -884,9 +859,7 @@ async function saveManual(){
 async function resetOverride(){
   if(!CURRENT) return;
   try{
-    const r = await fetch(`/api/games/${CURRENT.volume}/override`, {method: 'DELETE'});
-    const data = await r.json();
-    if(!r.ok) throw new Error(data.error || 'Reset failed');
+    const data = await api('DELETE', `/api/games/${CURRENT.volume}/override`, null, 'Reset failed');
     await loadGames();
     const updated = GAMES.find(x => x.volume === CURRENT.volume);
     if(updated) openModal(updated);
@@ -900,9 +873,7 @@ async function rescanLibrary(){
   const btn = document.getElementById('rescanBtn');
   btn.disabled = true;
   try{
-    const r = await fetch('/api/rescan', {method: 'POST'});
-    const data = await r.json();
-    if(!r.ok) throw new Error(data.error || 'Rescan failed');
+    const data = await api('POST', '/api/rescan', null, 'Rescan failed');
     await loadGames();
     toast(data.deferred ? 'Game is active — rescan deferred' : `Library rescanned (${data.games} games)`);
   } catch(e){
@@ -931,24 +902,22 @@ setInterval(pollStatus, 2000);
 
 
 def _serialize_cheat(entry):
-    has_xbe = bool(getattr(entry, "xbe_patches", None))
-    has_mem = bool(getattr(entry, "memory", None))
+    has_xbe = bool(entry.xbe_patches)
+    has_mem = bool(entry.memory)
     kind = "XBE+MEM" if (has_xbe and has_mem) else ("XBE" if has_xbe else ("MEM" if has_mem else "EMPTY"))
     return {
         "name": entry.name,
         "description": entry.description,
         "kind": kind,
-        "mem_ops": len(getattr(entry, "memory", ()) or ()),
-        "xbe_patches": len(getattr(entry, "xbe_patches", ()) or ()),
+        "mem_ops": len(entry.memory),
+        "xbe_patches": len(entry.xbe_patches),
     }
 
 
-def make_handler(get_games, metadata, reload_library, activity, log=None, telemetry=None, get_cheats=None,
+def make_handler(get_games, metadata, reload_library, activity, telemetry, log=None, get_cheats=None,
                  cheat_write_dir=None, zar_out_dir=None):
     converter = _ConvertManager(zar_out_dir=zar_out_dir, reload_library=reload_library, log=log)
-    cheat_dir = Path(cheat_write_dir) if cheat_write_dir else (
-        metadata.cache / "cheats" if getattr(metadata, "cache", None) else None
-    )
+    cheat_dir = Path(cheat_write_dir) if cheat_write_dir else metadata.cache / "cheats"
 
     class WebHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -1008,24 +977,7 @@ def make_handler(get_games, metadata, reload_library, activity, log=None, teleme
                 return
             if path == "/api/status":
                 games_by_vol = {g.volume: g for g in get_games()}
-                if telemetry is not None:
-                    snap = telemetry.snapshot(games_by_vol)
-                else:
-                    snap = {
-                        "connected": False,
-                        "playing": nlserve.is_playing(activity),
-                        "peer": "",
-                        "idle_sec": None,
-                        "volume": None,
-                        "game": None,
-                        "reads": 0,
-                        "bytes_served": 0,
-                        "resends": 0,
-                        "errors": 0,
-                        "bps": 0,
-                        "vnic": {"state": "idle", "traps": 0, "tx": 0, "rx": 0},
-                        "traces": [],
-                    }
+                snap = telemetry.snapshot(games_by_vol)
                 snap["convert"] = converter.snapshot()
                 self._json(HTTPStatus.OK, snap)
                 return
@@ -1052,14 +1004,13 @@ def make_handler(get_games, metadata, reload_library, activity, log=None, teleme
                 entries = [_serialize_cheat(e) for e in by_title.get(tid, [])]
                 json_text = ""
                 patch_files = []
-                if cheat_dir is not None:
-                    jf = cheat_dir / f"{tid_str}.json"
-                    if jf.is_file():
-                        json_text = jf.read_text(encoding="utf-8", errors="replace")
-                    sub = cheat_dir / tid_str
-                    if sub.is_dir():
-                        patch_files = sorted(p.name for p in sub.iterdir()
-                                             if p.is_file() and p.suffix.lower() in (".ips", ".bps"))
+                jf = cheat_dir / f"{tid_str}.json"
+                if jf.is_file():
+                    json_text = jf.read_text(encoding="utf-8", errors="replace")
+                sub = cheat_dir / tid_str
+                if sub.is_dir():
+                    patch_files = sorted(p.name for p in sub.iterdir()
+                                         if p.is_file() and p.suffix.lower() in (".ips", ".bps"))
                 self._json(HTTPStatus.OK, {
                     "title_id": tid_str,
                     "cheats": entries,
@@ -1090,8 +1041,8 @@ def make_handler(get_games, metadata, reload_library, activity, log=None, teleme
                     self._json(HTTPStatus.OK, {"results": []})
                     return
                 try:
-                    results = metadata.igdb_search(term, limit=15, all_platforms=all_platforms)
-                except (OSError, ValueError, KeyError, urllib.error.HTTPError) as err:
+                    results = metadata.igdb_search(term, all_platforms=all_platforms)
+                except (OSError, ValueError, KeyError) as err:
                     self._json(HTTPStatus.BAD_GATEWAY, {"error": str(err)})
                     return
                 self._json(HTTPStatus.OK, {"results": results})
@@ -1128,9 +1079,6 @@ def make_handler(get_games, metadata, reload_library, activity, log=None, teleme
                 self._json(HTTPStatus.ACCEPTED, st)
                 return
             if path.startswith("/api/cheats/"):
-                if cheat_dir is None:
-                    self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "writable cheats directory not configured"})
-                    return
                 tid_str = path[len("/api/cheats/"):].upper()
                 if not TITLE_ID_RE.match(tid_str):
                     self._json(HTTPStatus.BAD_REQUEST, {"error": "title_id must be 8 hex digits"})
@@ -1191,18 +1139,7 @@ def make_handler(get_games, metadata, reload_library, activity, log=None, teleme
                     self._json(err[0], {"error": err[1]})
                     return
                 key = game.path.name
-                entry = {}
-                if "igdb_id" in body and body["igdb_id"] not in (None, "", 0):
-                    try:
-                        entry["igdb_id"] = int(body["igdb_id"])
-                    except (TypeError, ValueError):
-                        self._json(HTTPStatus.BAD_REQUEST, {"error": "igdb_id must be an integer"})
-                        return
-                for field_name in library.OVERRIDE_TEXT_FIELDS:
-                    if field_name in body and isinstance(body[field_name], str) and body[field_name].strip():
-                        entry[field_name] = body[field_name].strip()
-                if isinstance(body.get("cover_file"), str) and body["cover_file"].strip():
-                    entry["cover_file"] = body["cover_file"].strip()
+                entry = dict(body)
                 if isinstance(body.get("cover_base64"), str) and body["cover_base64"].strip():
                     ov_err = metadata.overrides_error() if hasattr(metadata, "overrides_error") else ""
                     if ov_err:
@@ -1216,7 +1153,7 @@ def make_handler(get_games, metadata, reload_library, activity, log=None, teleme
                         return
                 try:
                     saved = metadata.save_override(key, entry)
-                except ValueError as exc:
+                except (TypeError, ValueError) as exc:
                     self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return
                 if log:
@@ -1234,9 +1171,6 @@ def make_handler(get_games, metadata, reload_library, activity, log=None, teleme
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             if path.startswith("/api/cheats/"):
-                if cheat_dir is None:
-                    self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "writable cheats directory not configured"})
-                    return
                 tid_str = path[len("/api/cheats/"):].upper()
                 if not TITLE_ID_RE.match(tid_str):
                     self._json(HTTPStatus.BAD_REQUEST, {"error": "title_id must be 8 hex digits"})
@@ -1280,9 +1214,9 @@ def make_handler(get_games, metadata, reload_library, activity, log=None, teleme
     return WebHandler
 
 
-def start_web_server(bind, port, get_games, metadata, reload_library, activity=None, log=None, telemetry=None,
+def start_web_server(bind, port, get_games, metadata, reload_library, telemetry, activity=None, log=None,
                      get_cheats=None, cheat_write_dir=None, zar_out_dir=None):
-    handler = make_handler(get_games, metadata, reload_library, activity, log, telemetry=telemetry,
+    handler = make_handler(get_games, metadata, reload_library, activity, telemetry, log=log,
                            get_cheats=get_cheats, cheat_write_dir=cheat_write_dir, zar_out_dir=zar_out_dir)
     server = ThreadingHTTPServer((bind, port), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)

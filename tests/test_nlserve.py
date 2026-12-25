@@ -97,7 +97,7 @@ class UdpTest(unittest.TestCase):
 
     def test_read_is_chunked_and_complete(self):
         image = nlserve.PatternImage(10 * 2048)
-        replies = nlserve.udp_replies(nlserve.single_volume(image), self.request(2, 7, 2500, 100))
+        replies = nlserve.udp_replies({0: image}, self.request(2, 7, 2500, 100))
         self.assertEqual(len(replies), 3)
         data = b""
         for at, reply in zip((0, 1024, 2048), replies):
@@ -107,7 +107,7 @@ class UdpTest(unittest.TestCase):
 
     def test_info_and_errors(self):
         image = nlserve.PatternImage(4096)
-        volumes = nlserve.single_volume(image)
+        volumes = {0: image}
         info = nlserve.udp_replies(volumes, self.request(1, 1, 0, 0))
         self.assertEqual(struct.unpack("<QII", info[0][20:]), (4096, 0, image.crc32))
         status = lambda replies: struct.unpack_from("<4sIiII", replies[0])[2]
@@ -191,7 +191,7 @@ class UdpTest(unittest.TestCase):
         self.addCleanup(client.close)
         for request_id in (1, 2, 3):
             client.sendto(self.request(2, request_id, 16, 0), server.getsockname())
-        volumes = nlserve.single_volume(nlserve.PatternImage(4096))
+        volumes = {0: nlserve.PatternImage(4096)}
         threading.Thread(target=nlserve.serve_udp, args=(server, volumes, lambda r: None, False),
                          daemon=True).start()
         reply = client.recv(2048)
@@ -313,17 +313,21 @@ class UdpTest(unittest.TestCase):
         self.assertEqual(len([r for r in records if r["event"] == "udp-failed"]), 1)
 
     def test_library_volumes(self):
+        import library
         with tempfile.NamedTemporaryFile() as handle:
             handle.write(b"x" * 100 + b"game partition")
             handle.flush()
-            game = types.SimpleNamespace(disc=nlserve.FileImage(Path(handle.name), 100, 14, checksum=False),
-                                         cover=b"\1\2", volume=9)
-            volumes = nlserve.library_volumes([game], b"catalog")
-            read = lambda volume, length: nlserve.udp_replies(volumes, self.request(2, 1, length, 0, volume))[0][20:]
-            self.assertEqual(read(9, 14), b"game partition")
-            self.assertEqual(read(nlserve.CATALOG_VOLUME, 7), b"catalog")
-            self.assertEqual(read(nlserve.COVER_VOLUME | 9, 2), b"\1\2")
-            self.assertNotIn(0, volumes)
+            disc = library.PartitionFile(Path(handle.name), 100)
+            try:
+                game = types.SimpleNamespace(disc=disc, cover=b"\1\2", volume=9)
+                volumes = nlserve.library_volumes([game], b"catalog")
+                read = lambda volume, length: nlserve.udp_replies(volumes, self.request(2, 1, length, 0, volume))[0][20:]
+                self.assertEqual(read(9, 14), b"game partition")
+                self.assertEqual(read(nlserve.CATALOG_VOLUME, 7), b"catalog")
+                self.assertEqual(read(nlserve.COVER_VOLUME | 9, 2), b"\1\2")
+                self.assertNotIn(0, volumes)
+            finally:
+                disc.close()
 
     def test_library_refresher_rescans_on_change(self):
         import library
@@ -331,9 +335,9 @@ class UdpTest(unittest.TestCase):
             folder = Path(tmp)
             metadata = library.Metadata(folder / "cache", None, offline=True)
             logs = []
-            sig = nlserve.library_signature([folder], library.image_files)
-            refresh = nlserve.make_library_refresher([folder], metadata, logs.append, sig)
+            load_into, refresh, _ = nlserve.make_library_controllers([folder], metadata, logs.append)
             volumes = {}
+            load_into(volumes)
             self.assertFalse(refresh(volumes))
             (folder / "new.iso").write_bytes(b"not-an-xbox-iso")
             self.assertTrue(refresh(volumes))
