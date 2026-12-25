@@ -396,15 +396,6 @@ static void unload_module_and_reboot(netdisk_t *m)
     HalReturnToFirmware(HalQuickRebootRoutine);
 }
 
-static uint32_t xorshift(uint32_t *state)
-{
-    uint32_t x = *state;
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    return *state = x;
-}
-
 static uint8_t g_buffer[65536] __attribute__((aligned(4096)));
 
 static NTSTATUS device_read(PDEVICE_OBJECT device, void *buffer, ULONG length, uint64_t offset, ULONG *done)

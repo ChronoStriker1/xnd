@@ -15,9 +15,6 @@
 #ifndef NLR1_SERVER_IP
 #error "Build with NLR1_SERVER_IP set, for example make NLR1_SERVER=192.0.2.10"
 #endif
-#ifndef NLR1_SERVER_PORT
-#define NLR1_SERVER_PORT 37100
-#endif
 
 #define IO_TIMEOUT_MS 5000
 #define RANDOM_READS 256
@@ -134,15 +131,6 @@ static bool read_range(int sock, uint64_t offset, uint32_t length)
         return false;
     }
     return true;
-}
-
-static uint32_t xorshift(uint32_t *state)
-{
-    uint32_t x = *state;
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    return *state = x;
 }
 
 static void report_baseline(void)

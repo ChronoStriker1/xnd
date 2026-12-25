@@ -17,6 +17,15 @@
 #define NLR1_SECTOR 2048u
 #define NLR1_KIND_PATTERN 0u
 
+static inline uint32_t xorshift(uint32_t *state)
+{
+    uint32_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    return *state = x;
+}
+
 static inline void nlr1_pattern_sector(uint32_t sector, uint8_t out[NLR1_SECTOR])
 {
     uint32_t x = sector * 0x9E3779B1u + 0x6D2B79F5u;
@@ -24,13 +33,11 @@ static inline void nlr1_pattern_sector(uint32_t sector, uint8_t out[NLR1_SECTOR]
         x = 1;
     }
     for (size_t i = 0; i < NLR1_SECTOR; i += 4) {
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        out[i] = (uint8_t)x;
-        out[i + 1] = (uint8_t)(x >> 8);
-        out[i + 2] = (uint8_t)(x >> 16);
-        out[i + 3] = (uint8_t)(x >> 24);
+        uint32_t w = xorshift(&x);
+        out[i] = (uint8_t)w;
+        out[i + 1] = (uint8_t)(w >> 8);
+        out[i + 2] = (uint8_t)(w >> 16);
+        out[i + 3] = (uint8_t)(w >> 24);
     }
 }
 
