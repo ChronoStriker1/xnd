@@ -253,6 +253,8 @@ def _parse_json_file(path, folder_title_id=None):
                 xbe_patches.append(XbePatch("ips", raw=(path.parent / str(p["ips"])).read_bytes()))
             elif "bps" in p:
                 xbe_patches.append(XbePatch("bps", raw=(path.parent / str(p["bps"])).read_bytes()))
+            else:
+                raise ValueError(f"{path.name}: cheat {name!r} has unknown xbe_patch keys {sorted(p)!r}")
         raw_mem = item.get("memory", [])
         if not isinstance(raw_mem, list):
             raise ValueError(f"{path.name}: 'memory' must be a list")

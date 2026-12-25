@@ -149,6 +149,19 @@ class CheatsTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "max 64"):
                 cheats._parse_json_file(path)
 
+    def test_unknown_xbe_patch_keys_raise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "53450036.json"
+            path.write_text(json.dumps({
+                "title_id": "53450036",
+                "cheats": [{
+                    "name": "Typo Patch",
+                    "xbe_patches": [{"fnd": "90", "rplace": "90"}],
+                }],
+            }))
+            with self.assertRaisesRegex(ValueError, "53450036.json.*Typo Patch"):
+                cheats._parse_json_file(path)
+
 
 if __name__ == "__main__":
     unittest.main()
