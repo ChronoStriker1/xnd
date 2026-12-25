@@ -1344,6 +1344,8 @@ static void draw_footer(menu_t *m)
             text = "Up/Down Select    Left/Right/A Change    B/Start Close";
         } else if (m->overlay == OVERLAY_CHEATS) {
             text = "Up/Down Select    A Toggle    X Clear All    B/Back Close";
+        } else if (m->overlay == OVERLAY_SEARCH) {
+            text = "D-Pad Move    A Type    X Backspace    Y Clear    B/Back Close";
         } else {
             text = "A Play   Y View   X Fav   Wht Info   Blk Filter   LT/RT Jump   Start Menu";
         }
