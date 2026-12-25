@@ -225,6 +225,27 @@ class CoverFileTests(unittest.TestCase):
             self.assertEqual(webui.bgra_to_bmp(cover)[54:], pixels)
             self.assertEqual(volume.crc32, zlib.crc32(pixels))
 
+    def test_cover_that_cannot_be_saved_is_kept_in_memory(self):
+        pixels = bytes(range(256)) * 816
+        done = types.SimpleNamespace(returncode=0, stdout=pixels)
+
+        def full_disk(path, data):
+            with open(path, "wb") as handle:
+                handle.write(data[:1000])
+            raise OSError(28, "No space left on device")
+
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(library.shutil, "which", return_value="ffmpeg"), \
+                mock.patch.object(library.subprocess, "run", return_value=done):
+            path = Path(folder) / "covers" / "41410001.bgra"
+            with mock.patch.object(Path, "write_bytes", full_disk):
+                self.assertEqual(library.cover_pixels(b"image", path), pixels)
+            self.assertEqual(list(path.parent.iterdir()), [])
+            with mock.patch.object(Path, "mkdir", side_effect=OSError(30, "Read-only file system")):
+                self.assertEqual(library.cover_pixels(b"image", path), pixels)
+            self.assertEqual(library.cover_pixels(b"image", path)[:], pixels)
+            self.assertEqual([p.name for p in path.parent.iterdir()], ["41410001.bgra"])
+
     def test_lost_or_shortened_cover_file_gives_an_error(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "41410001.bgra"

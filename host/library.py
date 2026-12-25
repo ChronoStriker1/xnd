@@ -1,6 +1,7 @@
 """Index a folder of Xbox disc images and attach game information to each one."""
 
 import bisect
+import contextlib
 import copy
 from dataclasses import dataclass, field
 import functools
@@ -859,9 +860,15 @@ def cover_pixels(image_bytes, cache_path=None):
                             input=image_bytes, capture_output=True, timeout=30)
     if result.returncode == 0 and len(result.stdout) == expected:
         if cache_path is not None:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            cache_path.write_bytes(result.stdout)
-            return CoverFile(cache_path)
+            partial = cache_path.with_name(cache_path.name + ".part")
+            try:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                partial.write_bytes(result.stdout)
+                partial.replace(cache_path)
+                return CoverFile(cache_path)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    partial.unlink()
         return result.stdout
     return b""
 
