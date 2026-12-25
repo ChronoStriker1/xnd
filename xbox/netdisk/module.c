@@ -238,8 +238,6 @@ static DRIVER_OBJECT g_driver = {
     },
 };
 
-static bool g_tracing;
-static uint32_t g_debug_budget;
 static uint32_t g_boot_reads;
 
 
@@ -250,11 +248,7 @@ static void trace(const char *text, uint32_t value)
     if (netdisk.log) {
         netdisk.log(text, value);
     }
-    if (!g_tracing) {
-        g_tracing = true;
-        send_log(text, value);
-        g_tracing = false;
-    }
+    send_log(text, value);
 }
 
 static inline uint16_t be16(uint16_t v)
@@ -285,16 +279,6 @@ static bool mac_equal(const uint8_t *a, const uint8_t *b)
     return true;
 }
 
-static ULONG now_ms(void)
-{
-    return KeTickCount;
-}
-
-static void stall_us(ULONG us)
-{
-    KeStallExecutionProcessor(us);
-}
-
 static void nic_stop(void)
 {
     REG(NvRegReceiverControl) &= ~NVREG_RCVCTL_START;
@@ -303,14 +287,14 @@ static void nic_stop(void)
         if (!((REG(NvRegReceiverStatus) & NVREG_RCVSTAT_BUSY) || (REG(NvRegTransmitterStatus) & NVREG_XMITSTAT_BUSY))) {
             break;
         }
-        stall_us(10);
+        KeStallExecutionProcessor(10);
     }
     REG(NvRegTxRxControl) = NVREG_TXRXCTL_DISABLE;
     for (int i = 0; i < 10000; i++) {
         if (REG(NvRegTxRxControl) & NVREG_TXRXCTL_IDLE) {
             break;
         }
-        stall_us(50);
+        KeStallExecutionProcessor(50);
     }
     REG(NvRegTxRxControl) = 0;
 }
@@ -420,9 +404,9 @@ static bool nic_init(void)
     nic_stop();
     trace("nic: stopped", REG(NvRegTxRxControl));
     REG(NvRegTxRxControl) = NVREG_TXRXCTL_RESET;
-    stall_us(10);
+    KeStallExecutionProcessor(10);
     REG(NvRegTxRxControl) = 0;
-    stall_us(10);
+    KeStallExecutionProcessor(10);
     REG(NvRegMIIMask) = 0;
     REG(NvRegIrqMask) = 0;
     REG(NvRegWakeUpFlags) = 0;
@@ -464,7 +448,7 @@ static bool nic_init(void)
     REG(NvRegAdapterControl) = (1 << NVREG_ADAPTCTL_PHYSHIFT) | NVREG_ADAPTCTL_PHYVALID;
     REG(NvRegMIISpeed) = NVREG_MIISPEED_BIT8 | NVREG_MIIDELAY;
     REG(NvRegMIIMask) = 0;
-    stall_us(50);
+    KeStallExecutionProcessor(50);
     if (phy) {
         NTSTATUS status = PhyInitialize(FALSE, NULL);
         trace("nic: phy status", (uint32_t)status);
@@ -473,7 +457,7 @@ static bool nic_init(void)
         }
     }
     REG(NvRegAdapterControl) |= NVREG_ADAPTCTL_RUNNING;
-    stall_us(50);
+    KeStallExecutionProcessor(50);
     DWORD link = phy ? PhyGetLinkState(FALSE) : g_link;
     g_link = link;
     uint32_t speed = (link & XNET_ETHERNET_LINK_10MBPS) ? NVREG_LINKSPEED_10MBPS : NVREG_LINKSPEED_100MBPS;
@@ -488,7 +472,7 @@ static bool nic_init(void)
     REG(NvRegReceiverControl) |= NVREG_RCVCTL_START;
     REG(NvRegTxRxControl) = NVREG_TXRXCTL_KICK | NVREG_TXRXCTL_GET;
     for (int i = 0; i < 20; i++) {
-        stall_us(1000);
+        KeStallExecutionProcessor(1000);
     }
     netdisk.stats.nic_inits++;
     if (phy) {
@@ -506,7 +490,7 @@ static bool tx_send_frame(const uint8_t *frame, uint32_t length)
     KIRQL old = KeRaiseIrqlToDpcLevel();
     uint32_t i = g_tx_next;
     for (uint32_t waited = 0; g_tx_ring[i].flags & NV_TX_VALID; waited++) {
-        stall_us(10);
+        KeStallExecutionProcessor(10);
         if (waited > 20000) {
             g_tx_ring[i].flags = 0;
             break;
@@ -567,9 +551,6 @@ static uint16_t ip_checksum(const uint8_t *p, uint32_t length)
 static void send_udp(uint32_t op, uint32_t id, uint32_t length, uint64_t offset, uint32_t volume,
                      const uint8_t *extra, uint32_t extra_length)
 {
-    if (extra_length > 240) {
-        extra_length = 240;
-    }
     uint8_t f[320];
     eth_header(f, netdisk.server_mac, 0x0800);
     uint8_t *ip = f + 14;
@@ -603,8 +584,6 @@ static void send_request(uint32_t op, uint32_t id, uint32_t length, uint64_t off
     send_udp(op, id, length, offset, volume, NULL, 0);
     netdisk.stats.requests++;
 }
-
-static bool nic_is_ours(void);
 
 static void send_log(const char *text, uint32_t value)
 {
@@ -830,15 +809,10 @@ static void handle_udp(const uint8_t *ip, uint32_t length, transfer_t *t)
 {
     uint32_t header = (ip[0] & 0x0f) * 4;
     uint32_t total = (uint32_t)ip[2] << 8 | ip[3];
-    uint32_t src;
-    memcpy(&src, ip + 12, 4);
-    if (total > length || header < 20 || src != netdisk.server_ip || (ip[6] & 0x3f) || ip[7]) {
+    if (total > length || total < header + 8 + 20) {
         return;
     }
     const uint8_t *udp = ip + header;
-    if (be16(*(const uint16_t *)(udp + 2)) != netdisk.client_port || total < header + 8 + 20) {
-        return;
-    }
     const uint8_t *m = udp + 8;
     uint32_t payload = total - header - 8 - 20;
     if (!t || get_le32(m) != NLU2_MAGIC || get_le32(m + 4) != t->id) {
@@ -860,10 +834,6 @@ static void handle_udp(const uint8_t *ip, uint32_t length, transfer_t *t)
     if (t->received[chunk / 64] & bit) {
         return;
     }
-    if (g_debug_budget) {
-        g_debug_budget--;
-        trace("udp: chunk at", at);
-    }
     if (!transfer_store(t, at, m + 20, payload)) {
         t->status = ND_STATUS_INVALID_USER_BUFFER;
         t->status_set = true;
@@ -882,10 +852,6 @@ static void poll_rx(transfer_t *t)
             break;
         }
         netdisk.stats.rx_frames++;
-        if (g_debug_budget) {
-            g_debug_budget--;
-            trace("rx: frame flags", flags | (uint32_t)d->length << 16);
-        }
         if ((flags & NV_RX_DESCRIPTORVALID) && !(flags & NV_RX_ERROR_MASK)) {
             uint32_t length = d->length;
             if ((flags & NV_RX_SUBTRACT1) && length) {
@@ -922,8 +888,8 @@ static bool ensure_nic(void)
     for (int attempt = 0; attempt < 30 && !g_server_mac_known; attempt++) {
         trace("arp: request, tick", KeTickCount);
         send_arp(1, NULL, hop);
-        ULONG start = now_ms();
-        while (!g_server_mac_known && now_ms() - start < 100) {
+        ULONG start = KeTickCount;
+        while (!g_server_mac_known && KeTickCount - start < 100) {
             poll_rx(NULL);
         }
     }
@@ -940,7 +906,7 @@ static int32_t transfer_run(transfer_t *t, uint32_t op, uint64_t offset)
     }
     int32_t result = STATUS_SUCCESS;
     t->id = ++g_request_id;
-    ULONG start = now_ms();
+    ULONG start = KeTickCount;
     ULONG wait = (op == NLU2_OP_SET_PATCH) ? 500 : (t->length >= 16384u ? 35 : 25);
     bool keep_id = (op == NLU2_OP_INFO || op == NLU2_OP_SET_PATCH);
     send_request(op, t->id, t->length, offset, t->volume);
@@ -955,7 +921,7 @@ static int32_t transfer_run(transfer_t *t, uint32_t op, uint64_t offset)
             result = STATUS_SUCCESS;
             break;
         }
-        ULONG now = now_ms();
+        ULONG now = KeTickCount;
         if (now - sent >= wait) {
             if (t->timeout_ms && now - start > t->timeout_ms) {
                 result = ND_STATUS_IO_TIMEOUT;
@@ -975,7 +941,7 @@ static int32_t transfer_run(transfer_t *t, uint32_t op, uint64_t offset)
             send_request(op, t->id, t->length, offset, t->volume);
             netdisk.stats.resends++;
             wait = wait < 500 ? wait * 2 : 500;
-            sent = now_ms();
+            sent = KeTickCount;
         }
     }
     vnic_leave_poll();
@@ -1239,34 +1205,27 @@ static void process_read(PIRP irp)
     netdisk.stats.vnic_tx_pkts = g_vnic_tx_pkts;
     netdisk.stats.vnic_rx_pkts = g_vnic_rx_pkts;
     netdisk.stats.vnic_rx_drops = g_vnic_rx_drops;
-    if ((g_vnic_irq_connects && !g_vnic_last_traps_logged) ||
-        (g_vnic_tx_pkts && !g_vnic_last_tx_logged) ||
-        (g_vnic_rx_pkts && !g_vnic_last_rx_logged) ||
-        (g_vnic_tx_pkts >= g_vnic_last_tx_logged + 16u) ||
-        (g_vnic_rx_pkts >= g_vnic_last_rx_logged + 16u) ||
-        g_vnic_unknown_ops) {
-        if (g_vnic_irq_connects && !g_vnic_last_traps_logged) {
-            g_vnic_last_traps_logged = g_vnic_traps ? g_vnic_traps : 1u;
-            trace("vnic: connected, traps", g_vnic_traps);
-        }
-        if (g_vnic_tx_pkts && !g_vnic_last_tx_logged) {
-            g_vnic_last_tx_logged = g_vnic_tx_pkts;
-            trace("vnic: first tx", g_vnic_tx_pkts);
-        }
-        if (g_vnic_rx_pkts && !g_vnic_last_rx_logged) {
-            g_vnic_last_rx_logged = g_vnic_rx_pkts;
-            trace("vnic: first rx", g_vnic_rx_pkts);
-        }
-        if (g_vnic_tx_pkts >= g_vnic_last_tx_logged + 16u || g_vnic_rx_pkts >= g_vnic_last_rx_logged + 16u) {
-            g_vnic_last_tx_logged = g_vnic_tx_pkts;
-            g_vnic_last_rx_logged = g_vnic_rx_pkts;
-            trace("vnic: tx_rx", ((g_vnic_tx_pkts & 0xFFFFu) << 16) | (g_vnic_rx_pkts & 0xFFFFu));
-        }
-        if (g_vnic_unknown_ops) {
-            trace("vnic: unknown op", g_vnic_last_unknown_op);
-            trace("vnic: unknown eip", g_vnic_last_unknown_eip);
-            g_vnic_unknown_ops = 0;
-        }
+    if (g_vnic_irq_connects && !g_vnic_last_traps_logged) {
+        g_vnic_last_traps_logged = g_vnic_traps ? g_vnic_traps : 1u;
+        trace("vnic: connected, traps", g_vnic_traps);
+    }
+    if (g_vnic_tx_pkts && !g_vnic_last_tx_logged) {
+        g_vnic_last_tx_logged = g_vnic_tx_pkts;
+        trace("vnic: first tx", g_vnic_tx_pkts);
+    }
+    if (g_vnic_rx_pkts && !g_vnic_last_rx_logged) {
+        g_vnic_last_rx_logged = g_vnic_rx_pkts;
+        trace("vnic: first rx", g_vnic_rx_pkts);
+    }
+    if (g_vnic_tx_pkts >= g_vnic_last_tx_logged + 16u || g_vnic_rx_pkts >= g_vnic_last_rx_logged + 16u) {
+        g_vnic_last_tx_logged = g_vnic_tx_pkts;
+        g_vnic_last_rx_logged = g_vnic_rx_pkts;
+        trace("vnic: tx_rx", ((g_vnic_tx_pkts & 0xFFFFu) << 16) | (g_vnic_rx_pkts & 0xFFFFu));
+    }
+    if (g_vnic_unknown_ops) {
+        trace("vnic: unknown op", g_vnic_last_unknown_op);
+        trace("vnic: unknown eip", g_vnic_last_unknown_eip);
+        g_vnic_unknown_ops = 0;
     }
     unlock();
     complete(irp, status, NT_SUCCESS(status) ? length : 0);
@@ -1462,23 +1421,12 @@ static void apply_cheats(void)
             continue;
         }
         switch (c->op) {
-        case NETDISK_CHEAT_WRITE8: {
-            uint8_t v = (uint8_t)c->value;
-            if (cheat_write(c->addr, &v, 1)) {
-                writes++;
-            }
-            break;
-        }
-        case NETDISK_CHEAT_WRITE16: {
-            uint16_t v = (uint16_t)c->value;
-            if (cheat_write(c->addr, &v, 2)) {
-                writes++;
-            }
-            break;
-        }
+        case NETDISK_CHEAT_WRITE8:
+        case NETDISK_CHEAT_WRITE16:
         case NETDISK_CHEAT_WRITE32: {
             uint32_t v = c->value;
-            if (cheat_write(c->addr, &v, 4)) {
+            uint32_t size = 1u << (c->op - NETDISK_CHEAT_WRITE8);
+            if (cheat_write(c->addr, &v, size)) {
                 writes++;
             }
             break;
@@ -1511,26 +1459,13 @@ static void apply_cheats(void)
             }
             break;
         }
-        case NETDISK_CHEAT_PTR_WRITE8: {
-            uint32_t target = ptr ? ptr + c->extra : 0;
-            uint8_t v = (uint8_t)c->value;
-            if (target && cheat_write(target, &v, 1)) {
-                writes++;
-            }
-            break;
-        }
-        case NETDISK_CHEAT_PTR_WRITE16: {
-            uint32_t target = ptr ? ptr + c->extra : 0;
-            uint16_t v = (uint16_t)c->value;
-            if (target && cheat_write(target, &v, 2)) {
-                writes++;
-            }
-            break;
-        }
+        case NETDISK_CHEAT_PTR_WRITE8:
+        case NETDISK_CHEAT_PTR_WRITE16:
         case NETDISK_CHEAT_PTR_WRITE32: {
             uint32_t target = ptr ? ptr + c->extra : 0;
             uint32_t v = c->value;
-            if (target && cheat_write(target, &v, 4)) {
+            uint32_t size = 1u << (c->op - NETDISK_CHEAT_PTR_WRITE8);
+            if (target && cheat_write(target, &v, size)) {
                 writes++;
             }
             break;
@@ -1558,7 +1493,6 @@ void __cdecl netdisk_boot(void)
     g_vnic_guest_intr = NULL;
     g_polling_mode = false;
     g_vnic_tx_pending = false;
-    g_vnic_irq_pending = false;
     g_cheat_active = false;
     g_cheat_logged = false;
     rcache_invalidate();
@@ -1579,7 +1513,6 @@ void __cdecl netdisk_boot(void)
         netdisk.stats.last_status = start_worker();
     }
     hook_title_compat(true);
-    g_debug_budget = 0;
     g_boot_reads = 0;
     trace("boot: device", (uint32_t)netdisk.stats.last_status);
     trace("boot: real_nic", (uint32_t)g_real_nic);
@@ -1613,7 +1546,6 @@ static int32_t nd_install(void)
         return ND_STATUS_DEVICE_NOT_CONNECTED;
     }
     uint8_t info[16];
-    netdisk.disk_size = sizeof info;
     transfer_t t = {.volume = netdisk.volume, .length = sizeof info, .linear = info, .timeout_ms = netdisk.timeout_ms};
     trace("install: info request", 0);
     status = transfer_run(&t, NLU2_OP_INFO, 0);
@@ -1656,14 +1588,14 @@ static int32_t nd_fetch(uint32_t volume, uint64_t offset, void *buffer, uint32_t
     return status;
 }
 
-static int32_t nd_select(uint32_t volume)
+static int32_t nd_select_volume(uint32_t volume, uint32_t op, uint64_t offset, uint32_t timeout)
 {
     if (!lock()) {
         return ND_STATUS_INVALID_DEVICE_STATE;
     }
     uint8_t info[16];
-    transfer_t t = {.volume = volume, .length = sizeof info, .linear = info, .timeout_ms = netdisk.timeout_ms};
-    int32_t status = transfer_run(&t, NLU2_OP_INFO, 0);
+    transfer_t t = {.volume = volume, .length = sizeof info, .linear = info, .timeout_ms = timeout};
+    int32_t status = transfer_run(&t, op, offset);
     if (NT_SUCCESS(status)) {
         rcache_invalidate();
         netdisk.volume = volume;
@@ -1674,23 +1606,15 @@ static int32_t nd_select(uint32_t volume)
     return status;
 }
 
+static int32_t nd_select(uint32_t volume)
+{
+    return nd_select_volume(volume, NLU2_OP_INFO, 0, netdisk.timeout_ms);
+}
+
 static int32_t nd_set_patches(uint32_t volume, uint32_t mask)
 {
-    if (!lock()) {
-        return ND_STATUS_INVALID_DEVICE_STATE;
-    }
-    uint8_t info[16];
     uint32_t timeout = netdisk.game_timeout_ms > 30000 ? netdisk.game_timeout_ms : 30000;
-    transfer_t t = {.volume = volume, .length = sizeof info, .linear = info, .timeout_ms = timeout};
-    int32_t status = transfer_run(&t, NLU2_OP_SET_PATCH, mask);
-    if (NT_SUCCESS(status)) {
-        rcache_invalidate();
-        netdisk.volume = volume;
-        netdisk.disk_size = (uint64_t)get_le32(info) | (uint64_t)get_le32(info + 4) << 32;
-        netdisk.disk_crc32 = get_le32(info + 12);
-    }
-    unlock();
-    return status;
+    return nd_select_volume(volume, NLU2_OP_SET_PATCH, mask, timeout);
 }
 
 static int32_t nd_info(uint32_t volume, uint64_t *size_out)
@@ -1711,9 +1635,6 @@ static int32_t nd_info(uint32_t volume, uint64_t *size_out)
 static void send_raw_udp(const uint8_t *dst_mac, uint32_t src_ip, uint32_t dst_ip, uint16_t src_port,
                          uint16_t dst_port, const uint8_t *payload, uint32_t payload_len)
 {
-    if (payload_len > 600u) {
-        return;
-    }
     uint8_t f[14 + 20 + 8 + 600];
     eth_header(f, dst_mac, 0x0800);
     uint8_t *ip = f + 14;
@@ -1790,8 +1711,8 @@ static void dhcp_send_msg(uint8_t msg_type, uint32_t xid, uint32_t req_ip, uint3
 static bool dhcp_poll_reply(uint32_t xid, uint8_t want_type, uint32_t timeout_ms, uint32_t *out_ip,
                             uint32_t *out_mask, uint32_t *out_gw, uint32_t *out_srv)
 {
-    ULONG start = now_ms();
-    while (now_ms() - start < timeout_ms) {
+    ULONG start = KeTickCount;
+    while (KeTickCount - start < timeout_ms) {
         for (int budget = 0; budget < RX_COUNT; budget++) {
             volatile descriptor_t *d = &g_rx_ring[g_rx_head];
             uint16_t flags = d->flags;
@@ -1888,8 +1809,8 @@ static bool discover_server_lan(uint32_t *out_server, uint16_t *out_port)
     uint16_t port = netdisk.server_port ? netdisk.server_port : 37100;
     for (int attempt = 0; attempt < 6; attempt++) {
         send_raw_udp(bcast, netdisk.client_ip, 0xFFFFFFFFu, netdisk.client_port, port, req, sizeof req);
-        ULONG start = now_ms();
-        while (now_ms() - start < 250) {
+        ULONG start = KeTickCount;
+        while (KeTickCount - start < 250) {
             for (int budget = 0; budget < RX_COUNT; budget++) {
                 volatile descriptor_t *d = &g_rx_ring[g_rx_head];
                 uint16_t flags = d->flags;

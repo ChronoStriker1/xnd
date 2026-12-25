@@ -1,6 +1,6 @@
 #pragma once
 
-// Virtual NIC (Stage 1 + Stage 2):
+// Virtual NIC:
 // - Traps title MMIO accesses to 0xFEF00000..0xFEF00FFF via IDT[0x0E] (#PF)
 //   while netdisk drives the real nForce NIC through a private remapped PTE.
 // - Intercepts PhyInitialize / PhyGetLinkState / KeConnectInterrupt /
@@ -56,7 +56,6 @@ static ULONG g_vnic_bus_level;
 static bool g_real_irq_connected;
 static volatile bool g_polling_mode;
 static volatile bool g_vnic_tx_pending;
-static volatile bool g_vnic_irq_pending;
 static PKINTERRUPT g_vnic_guest_intr;
 
 static uint32_t g_vnic_traps;
@@ -68,8 +67,6 @@ static uint32_t g_vnic_irq_connects;
 static uint32_t g_vnic_tx_pkts;
 static uint32_t g_vnic_rx_pkts;
 static uint32_t g_vnic_rx_drops;
-static uint32_t g_vnic_guest_irqs;
-static uint32_t g_real_irqs;
 static uint32_t g_vnic_last_tx_logged;
 static uint32_t g_vnic_last_rx_logged;
 
@@ -77,7 +74,6 @@ static bool g_vnic_active;
 static bool g_vnic_split_pde;
 static uint32_t g_vnic_saved_pde;
 static uint32_t g_vnic_saved_pte;
-static uint32_t g_vnic_pt_phys;
 static uint32_t g_vnic_enable_rc;
 uint32_t g_vnic_orig_pf;
 
@@ -139,7 +135,6 @@ static void vnic_fire_guest_irq_at_dpc(void)
     guest = g_vnic_guest_intr;
     if (guest && guest->Connected && guest->ServiceRoutine &&
         (g_vnic_irq_status & g_vnic_regs[NvRegIrqMask >> 2])) {
-        g_vnic_guest_irqs++;
         ((PKSERVICE_ROUTINE)guest->ServiceRoutine)(guest, guest->ServiceContext);
     }
     KfLowerIrql(old);
@@ -211,7 +206,7 @@ static void vnic_process_tx(void)
     uint32_t tx_phys = g_vnic_regs[NvRegTxRingPhysAddr >> 2];
     uint32_t ring_sz = g_vnic_regs[NvRegRingSizes >> 2];
     uint32_t tx_count = (ring_sz & 0xFFFFu) + 1u;
-    if (!tx_phys || tx_phys >= 0x04000000u || tx_count == 0 || tx_count > 512u ||
+    if (!tx_phys || tx_phys >= 0x04000000u || tx_count > 512u ||
         tx_phys + tx_count * (uint32_t)sizeof(descriptor_t) > 0x04000000u) {
         return;
     }
@@ -289,8 +284,7 @@ static VOID NTAPI vnic_poll_dpc(PKDPC dpc, PVOID ctx, PVOID a1, PVOID a2)
         g_vnic_tx_pending = false;
         vnic_process_tx();
     }
-    if (g_vnic_irq_pending || (g_vnic_irq_status & g_vnic_regs[NvRegIrqMask >> 2])) {
-        g_vnic_irq_pending = false;
+    if (g_vnic_irq_status & g_vnic_regs[NvRegIrqMask >> 2]) {
         vnic_fire_guest_irq_at_dpc();
     }
 }
@@ -315,7 +309,7 @@ static void vnic_deliver_rx(const uint8_t *frame, uint32_t length)
     uint32_t rx_phys = g_vnic_regs[NvRegRxRingPhysAddr >> 2];
     uint32_t ring_sz = g_vnic_regs[NvRegRingSizes >> 2];
     uint32_t rx_count = ((ring_sz >> 16) & 0xFFFFu) + 1u;
-    if (!rx_phys || rx_phys >= 0x04000000u || rx_count == 0 || rx_count > 512u ||
+    if (!rx_phys || rx_phys >= 0x04000000u || rx_count > 512u ||
         rx_phys + rx_count * (uint32_t)sizeof(descriptor_t) > 0x04000000u) {
         return;
     }
@@ -366,7 +360,6 @@ static BOOLEAN NTAPI netdisk_real_isr(PKINTERRUPT intr, PVOID ctx)
     }
     REG(NvRegIrqMask) = 0;
     REG(NvRegIrqStatus) = st;
-    g_real_irqs++;
     if (!g_polling_mode) {
         KeInsertQueueDpc(&g_real_rx_dpc, NULL, NULL);
     }
@@ -479,9 +472,6 @@ static void vnic_reg_write32(uint32_t off, uint32_t val)
         break;
     case NvRegIrqMask:
         g_vnic_regs[off >> 2] = val;
-        if (val & g_vnic_irq_status) {
-            g_vnic_irq_pending = true;
-        }
         break;
     case NvRegMIIStatus:
         g_vnic_regs[off >> 2] &= ~val;
@@ -909,7 +899,6 @@ static void vnic_real_irq_enable(bool enable)
         }
         g_vnic_guest_intr = NULL;
         g_vnic_tx_pending = false;
-        g_vnic_irq_pending = false;
         if (g_real_irq_connected) {
             KeCancelTimer(&g_vnic_timer);
             KeDisconnectInterrupt(&g_real_intr);
@@ -945,8 +934,6 @@ static void vnic_trap_enable(bool enable)
         g_vnic_tx_pkts = 0;
         g_vnic_rx_pkts = 0;
         g_vnic_rx_drops = 0;
-        g_vnic_guest_irqs = 0;
-        g_real_irqs = 0;
         g_vnic_last_tx_logged = 0;
         g_vnic_last_rx_logged = 0;
         g_vnic_guest_intr = NULL;
@@ -954,7 +941,6 @@ static void vnic_trap_enable(bool enable)
         // Precompute PT physical address, connect real IRQ 4 (masked), and
         // install IDT[0x0E] before cli/unmap so all kernel calls run at IF=1.
         uint32_t pt_phys = MmGetPhysicalAddress(g_vnic_pt);
-        g_vnic_pt_phys = pt_phys;
         if (pt_phys & 0xFFFu) {
             g_vnic_enable_rc = 3;
             return;
