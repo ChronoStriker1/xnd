@@ -294,30 +294,20 @@ def serial_for(title_id):
     return f"{letters.decode()}-{title_id & 0xFFFF:03d}"
 
 
-def game_partition(handle):
+def game_partition(read, total_size):
     for offset in (0, REDUMP_GAME_PARTITION):
-        handle.seek(offset + 32 * SECTOR)
-        if handle.read(len(XDVDFS_MAGIC)) == XDVDFS_MAGIC:
+        if offset + 33 * SECTOR <= total_size and read(offset + 32 * SECTOR, len(XDVDFS_MAGIC)) == XDVDFS_MAGIC:
             return offset
     return None
 
 
-def find_root_file(handle, offset, name):
-    handle.seek(offset + 32 * SECTOR + 0x14)
-    root_sector, root_size = struct.unpack("<II", handle.read(8))
-    handle.seek(offset + root_sector * SECTOR)
-    table = handle.read(root_size)
-    pending = [0]
-    while pending:
-        node = pending.pop()
-        if node * 4 + 14 > len(table):
-            continue
-        left, right, sector, size, _, length = struct.unpack_from("<HHIIBB", table, node * 4)
-        if left == 0xFFFF:
-            continue
-        if table[node * 4 + 14:node * 4 + 14 + length].decode("latin-1").lower() == name:
-            return sector, size
-        pending += [child for child in (left, right) if child]
+def find_default_xbe(read, offset=0):
+    import xdvdfs
+    for rel, sector, size, is_dir in xdvdfs.walk(read, offset):
+        if not is_dir and rel.lower() == "default.xbe":
+            return sector * xdvdfs.SECTOR, size
+        if "/" in rel:
+            return None
     return None
 
 
@@ -331,26 +321,6 @@ def read_certificate(xbe):
     name = xbe[cert + 0xC:cert + 0xC + 80].decode("utf-16-le").split("\0")[0]
     regions, = struct.unpack_from("<I", xbe, cert + 0xA0)
     return title_id, name, regions
-
-
-def find_root_file_reader(read_fn, offset, name):
-    vol = read_fn(offset + 32 * SECTOR, SECTOR)
-    if vol[:len(XDVDFS_MAGIC)] != XDVDFS_MAGIC:
-        return None
-    root_sector, root_size = struct.unpack_from("<II", vol, 0x14)
-    table = read_fn(offset + root_sector * SECTOR, root_size)
-    pending = [0]
-    while pending:
-        node = pending.pop()
-        if node * 4 + 14 > len(table):
-            continue
-        left, right, sector, size, _, length = struct.unpack_from("<HHIIBB", table, node * 4)
-        if left == 0xFFFF:
-            continue
-        if table[node * 4 + 14:node * 4 + 14 + length].decode("latin-1").lower() == name:
-            return sector, size
-        pending += [child for child in (left, right) if child]
-    return None
 
 
 def probe_image(path):
@@ -374,35 +344,35 @@ def probe_image(path):
     if path.suffix.lower() == ".cci":
         import cci
         raw_disc = cci.CCIDisc(path, 0)
-        part_off = None
-        for cand in (0, REDUMP_GAME_PARTITION):
-            if cand + 33 * SECTOR <= raw_disc.total_size:
-                if raw_disc.read_raw(cand + 32 * SECTOR, len(XDVDFS_MAGIC)) == XDVDFS_MAGIC:
-                    part_off = cand
-                    break
+        part_off = game_partition(raw_disc.read_raw, raw_disc.total_size)
         if part_off is None:
             raw_disc.close()
             return None
-        entry = find_root_file_reader(raw_disc.read_raw, part_off, "default.xbe")
+        entry = find_default_xbe(raw_disc.read_raw, part_off)
         if entry is None:
             raw_disc.close()
             return None
-        sector, size = entry
-        xbe = raw_disc.read_raw(part_off + sector * SECTOR, min(size, 1 << 20))
+        xbe_offset, size = entry
+        xbe = raw_disc.read_raw(part_off + xbe_offset, min(size, 1 << 20))
         raw_disc.partition_offset = part_off
         raw_disc.size = raw_disc.total_size - part_off
         return (raw_disc, *read_certificate(xbe))
-    with path.open("rb") as handle:
-        offset = game_partition(handle)
-        if offset is None:
-            return None
-        entry = find_root_file(handle, offset, "default.xbe")
-        if entry is None:
-            return None
-        sector, size = entry
-        handle.seek(offset + sector * SECTOR)
-        title_id, name, regions = read_certificate(handle.read(min(size, 1 << 20)))
-    return PartitionFile(path, offset), title_id, name, regions
+    disc = PartitionFile(path, 0)
+    offset = game_partition(disc.read, disc.size)
+    if offset is None:
+        disc.close()
+        return None
+    if offset:
+        disc.close()
+        disc = PartitionFile(path, offset)
+    entry = find_default_xbe(disc.read)
+    if entry is None:
+        disc.close()
+        return None
+    xbe_offset, size = entry
+    title_id, name, regions = read_certificate(disc.read(xbe_offset, min(size, 1 << 20)))
+    disc.close()
+    return disc, title_id, name, regions
 
 
 def archive_entry(probed):
@@ -582,16 +552,14 @@ class Metadata:
                 if err.code == 401 and attempt == 0:
                     continue
                 raise
-        return []
 
-    def igdb_search(self, term, limit=15, all_platforms=False):
+    def igdb_search(self, term, all_platforms=False):
         """Search IGDB for candidate games and return simplified dicts for manual matching."""
         cleaned = term.replace("\\", "").replace('"', "").strip()
         if not cleaned:
             return []
-        limit = max(1, min(int(limit), 25))
         where = "" if all_platforms else f"where platforms = ({IGDB_XBOX_PLATFORM}); "
-        query = f'search "{cleaned}"; {where}limit {limit}; {IGDB_FIELDS}'
+        query = f'search "{cleaned}"; {where}limit 15; {IGDB_FIELDS}'
         results = self.igdb_query(query)
         candidates = []
         for item in results:
@@ -714,8 +682,6 @@ class Metadata:
         return merged
 
     def save_override(self, key, entry):
-        if not key or not isinstance(key, str):
-            raise ValueError("override key must be a non-empty string")
         cleaned = {}
         if "igdb_id" in entry and entry["igdb_id"] not in (None, "", 0):
             igdb_id = int(entry["igdb_id"])
@@ -960,11 +926,9 @@ def image_files(folders):
 def scan(folders, metadata, log=print, previous=None):
     games = []
     cache = previous if previous is not None else {}
-    has_overrides = hasattr(metadata, "override_for")
-    store = metadata.cache / "images.idx" if getattr(metadata, "cache", None) else None
+    store = metadata.cache / "images.idx" if metadata else None
     index = load_index(store) if store else {}
-    tracks_scan = hasattr(metadata, "_in_scan")
-    if tracks_scan:
+    if metadata:
         metadata._in_scan = True
         metadata._gamedb_failed_in_scan = False
     try:
@@ -978,7 +942,7 @@ def scan(folders, metadata, log=print, previous=None):
             if key is None or cached_key != key:
                 cached = None
             if cached is not None:
-                override = metadata.override_for(cached.serial, path.name) if has_overrides else {}
+                override = metadata.override_for(cached.serial, path.name)
                 tag = json.dumps(override, sort_keys=True)
                 if getattr(cached, "_override_tag", "") == tag and not getattr(cached, "_lookup_incomplete", False):
                     games.append(cached)
@@ -994,15 +958,10 @@ def scan(folders, metadata, log=print, previous=None):
                     log({"event": "image-skipped", "file": path.name, "error": "no XDVDFS game partition"})
                     continue
                 disc, title_id, xbe_title, regions = probed
-                override = metadata.override_for(serial_for(title_id), path.name) if has_overrides else {}
+                override = metadata.override_for(serial_for(title_id), path.name)
                 tag = json.dumps(override, sort_keys=True)
             info, cover = metadata.lookup(title_id, xbe_title, regions, filename=path.name)
-            if hasattr(metadata, "cover_cache_path"):
-                bgra_cache = metadata.cover_cache_path(title_id, path.name, override)
-            elif getattr(metadata, "cache", None):
-                bgra_cache = metadata.cache / "covers" / f"{title_id:08X}.bgra"
-            else:
-                bgra_cache = None
+            bgra_cache = metadata.cover_cache_path(title_id, path.name, override)
             game = Game(path, disc, title_id, xbe_title, regions, info, cover_pixels(cover, bgra_cache))
             game.cover_file = cover if cover and len(cover) <= COVER_WIDTH * COVER_HEIGHT * 4 else b""
             if game.cover:
@@ -1014,14 +973,14 @@ def scan(folders, metadata, log=print, previous=None):
                     except OSError:
                         game.cover_tag = 0
             game._override_tag = tag
-            game._lookup_incomplete = bool(getattr(metadata, "_last_lookup_incomplete", False))
+            game._lookup_incomplete = bool(metadata._last_lookup_incomplete)
             if key is not None:
                 cache[str(path)] = key, game
             games.append(game)
             log({"event": "image-indexed", "file": path.name, "serial": game.serial, "title": info.title,
                  "sources": info.sources, "cover": bool(game.cover)})
     finally:
-        if tracks_scan:
+        if metadata:
             metadata._in_scan = False
             metadata._gamedb_failed_in_scan = False
     entries = {str(game.path): game.disc.entry for game in games if getattr(game.disc, "entry", None)}

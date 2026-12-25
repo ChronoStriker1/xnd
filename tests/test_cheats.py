@@ -1,4 +1,3 @@
-import hashlib
 import json
 import struct
 import sys
@@ -46,7 +45,7 @@ def _make_fake_xbe(payload=b"HELLO WORLD!" + b"\x00" * 100):
     # 1 section: raw at 0x1000, size len(payload)
     struct.pack_into("<IIIII", buf, 0x200, 0x7, 0x11000, len(payload), 0x1000, len(payload))
     buf[0x1000:0x1000 + len(payload)] = payload
-    return cheats.recompute_xbe_section_hashes(bytes(buf))
+    return bytes(buf)
 
 
 class CheatsTest(unittest.TestCase):
@@ -74,12 +73,6 @@ class CheatsTest(unittest.TestCase):
         patched = cheats.apply_xbe_patches(xbe, [cheats.XbePatch("pattern", find=b"WORLD", replace=b"XBOX!")])
         self.assertEqual(patched[0x1000:0x100C], b"HELLO XBOX!!")
         self.assertEqual(patched[:0x1000], xbe[:0x1000])
-        # Explicit recompute_hashes updates section SHA-1
-        rehashed = cheats.apply_xbe_patches(
-            xbe, [cheats.XbePatch("pattern", find=b"WORLD", replace=b"XBOX!")], recompute_hashes=True)
-        rsize = struct.unpack_from("<I", rehashed, 0x210)[0]
-        expected_sha = hashlib.sha1(struct.pack("<I", rsize) + rehashed[0x1000:0x1000 + rsize]).digest()
-        self.assertEqual(rehashed[0x224:0x238], expected_sha)
 
     def test_scan_serialize_and_patched_disc(self):
         xbe = _make_fake_xbe()

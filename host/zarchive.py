@@ -125,9 +125,8 @@ class ZArchiveReader:
 
 
 class ZArchiveWriter:
-    def __init__(self, path, level=6):
+    def __init__(self, path):
         self.handle = open(path, "wb")
-        self.level = level
         self.pool = ThreadPoolExecutor(min(MAX_THREADS, os.process_cpu_count() or 1))
         self.jobs = deque()
         self.sha = hashlib.sha256()
@@ -145,7 +144,7 @@ class ZArchiveWriter:
         self.written += len(data)
 
     def _compress(self, block):
-        compressed = zstd.compress(block, self.level)
+        compressed = zstd.compress(block, 6)
         return compressed if len(compressed) < BLOCK else block
 
     def _store(self, block):

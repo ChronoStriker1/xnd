@@ -1,7 +1,6 @@
 """XBE patching (IPS, BPS, JSON hex/offset) and live memory cheat catalog for XND."""
 
 from dataclasses import dataclass, field
-import hashlib
 import json
 from pathlib import Path
 import re
@@ -179,30 +178,10 @@ def apply_bps(source, patch):
     return bytes(out)
 
 
-def recompute_xbe_section_hashes(xbe_bytes):
-    """Update SHA-1 section digests in an XBE header after patching section data."""
-    if len(xbe_bytes) < 0x180 or xbe_bytes[:4] != b"XBEH":
-        return xbe_bytes
-    out = bytearray(xbe_bytes)
-    base, = struct.unpack_from("<I", out, 0x104)
-    n_sec, sec_addr = struct.unpack_from("<II", out, 0x11C)
-    sec_off = sec_addr - base
-    if sec_off < 0 or sec_off + n_sec * 56 > len(out):
-        return bytes(out)
-    for i in range(n_sec):
-        so = sec_off + i * 56
-        _, _, _, raddr, rsize = struct.unpack_from("<IIIII", out, so)
-        if rsize == 0 or raddr + rsize > len(out):
-            continue
-        digest = hashlib.sha1(struct.pack("<I", rsize) + bytes(out[raddr:raddr + rsize])).digest()
-        out[so + 36:so + 56] = digest
-    return bytes(out)
-
-
-def apply_xbe_patches(xbe_bytes, patches, recompute_hashes=False):
+def apply_xbe_patches(xbe_bytes, patches):
     """Apply a sequence of XbePatch objects to default.xbe.
 
-    Leaves the XBE header and its RSA signature untouched by default, matching
+    Leaves the XBE header and its RSA signature untouched, matching
     standard Xbox softmod/BIOS patching (NKPatcher skips section SHA-1 checks
     while mutating the signed header breaks header checks on XDK 5849+ titles).
     """
@@ -229,7 +208,7 @@ def apply_xbe_patches(xbe_bytes, patches, recompute_hashes=False):
             data = bytes(buf)
         else:
             raise ValueError(f"unknown patch kind: {patch.kind}")
-    return recompute_xbe_section_hashes(data) if recompute_hashes else data
+    return data
 
 
 def _parse_json_file(path, folder_title_id=None):
@@ -362,11 +341,8 @@ def serialize_cheats(entries):
 
 def locate_default_xbe(disc):
     """Return (byte_offset, byte_length) of default.xbe inside a disc image, or None."""
-    import xdvdfs
-    for rel, sector, size, is_dir in xdvdfs.walk(disc.read, 0):
-        if not is_dir and rel.lower() == "default.xbe":
-            return sector * xdvdfs.SECTOR, size
-    return None
+    import library
+    return library.find_default_xbe(disc.read)
 
 
 class PatchedDisc:

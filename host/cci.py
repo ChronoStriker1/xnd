@@ -90,8 +90,6 @@ def split_parts(path):
         cm = SPLIT_RE.match(candidate.stem)
         if cm and cm.group(1).lower() == base.lower():
             siblings.append((int(cm.group(2)), candidate))
-    if not siblings:
-        return [path]
     siblings.sort(key=lambda item: item[0])
     return [p for _, p in siblings]
 
@@ -126,7 +124,6 @@ class _CCIPart:
             raise ValueError("CCI uncompressed size is not sector-aligned")
         self.uncompressed_size = uncomp_size
         self.sector_count = uncomp_size // block_size
-        self.index_offset = index_off
         self.index_alignment = idx_align
         self.block_size = block_size
         idx_bytes = os.pread(self._fd, (self.sector_count + 1) * 4, index_off)
@@ -200,8 +197,6 @@ class CCIDisc:
         if cached is not None:
             return cached
         pidx = bisect.bisect_right(self._part_starts, logical_sector) - 1
-        if pidx < 0:
-            raise ValueError("sector out of range")
         part = self.parts[pidx]
         local = logical_sector - self._part_starts[pidx]
         data = part.read_sector(local)

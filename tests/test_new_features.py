@@ -18,20 +18,7 @@ import library
 import nlserve
 import webui
 import xdvdfs
-
-
-def make_fake_xbe(title_id=0x53450036, title="Test Game", regions=1):
-    base = 0x10000
-    cert_off = 0x200
-    buf = bytearray(0x400)
-    buf[:4] = b"XBEH"
-    struct.pack_into("<I", buf, 0x104, base)
-    struct.pack_into("<I", buf, 0x118, base + cert_off)
-    struct.pack_into("<I", buf, cert_off + 8, title_id)
-    enc = title.encode("utf-16-le")[:78]
-    buf[cert_off + 0xC:cert_off + 0xC + len(enc)] = enc
-    struct.pack_into("<I", buf, cert_off + 0xA0, regions)
-    return bytes(buf)
+from test_library import make_fake_xbe
 
 
 def lz4_encode_zero_sector(size=2048):
@@ -225,7 +212,6 @@ class TestDiscoveryTelemetryAndWebUI(unittest.TestCase):
                 cheat_write_dir=cheat_dir, zar_out_dir=cache_dir / "zar")
             base = f"http://127.0.0.1:{srv.server_address[1]}"
             try:
-                # 1. /api/status
                 with urllib.request.urlopen(f"{base}/api/status") as r:
                     st = json.loads(r.read())
                 self.assertIn("vnic", st)

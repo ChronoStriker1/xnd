@@ -17,16 +17,22 @@ import nlserve  # noqa: E402
 import webui  # noqa: E402
 
 
-def fake_xiso(title_id, name, regions, partition_offset=0):
-    """Build a minimal XDVDFS image with one root file, default.xbe, holding an XBE certificate."""
+def make_fake_xbe(title_id=0x53450036, title="Test Game", regions=1):
     base, cert = 0x10000, 0x200
     xbe = bytearray(0x400)
     xbe[0:4] = b"XBEH"
     struct.pack_into("<I", xbe, 0x104, base)
     struct.pack_into("<I", xbe, 0x118, base + cert)
     struct.pack_into("<I", xbe, cert + 8, title_id)
-    xbe[cert + 0xC:cert + 0xC + 2 * len(name)] = name.encode("utf-16-le")
+    enc = title.encode("utf-16-le")[:78]
+    xbe[cert + 0xC:cert + 0xC + len(enc)] = enc
     struct.pack_into("<I", xbe, cert + 0xA0, regions)
+    return bytes(xbe)
+
+
+def fake_xiso(title_id, name, regions, partition_offset=0):
+    """Build a minimal XDVDFS image with one root file, default.xbe, holding an XBE certificate."""
+    xbe = make_fake_xbe(title_id, name, regions)
     root_sector, xbe_sector = 34, 35
     image = bytearray(partition_offset + 36 * 2048)
     volume = partition_offset + 32 * 2048

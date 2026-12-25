@@ -17,22 +17,16 @@ import zarchive
 CHUNK = 1 << 20
 
 
-def image_reader(handle, offset):
-    def read(at, length):
-        data = os.pread(handle.fileno(), length, offset + at)
-        if len(data) != length:
-            raise OSError(f"short read at {offset + at}")
-        return data
-    return read
-
-
 def image_entries(path):
-    handle = open(path, "rb")
-    offset = library.game_partition(handle)
+    disc = library.PartitionFile(path, 0)
+    offset = library.game_partition(disc.read, disc.size)
     if offset is None:
+        disc.close()
         raise ValueError(f"{path} has no XDVDFS game partition")
-    read = image_reader(handle, 0)
-    return handle, offset, list(xdvdfs.walk(read, offset))
+    if offset:
+        disc.close()
+        disc = library.PartitionFile(path, offset)
+    return disc, list(xdvdfs.walk(disc.read, 0))
 
 
 @contextlib.contextmanager
@@ -56,9 +50,8 @@ def partial_file(output):
 
 
 def write_archive(image, partial):
-    handle, offset, entries = image_entries(image)
-    with handle:
-        read = image_reader(handle, offset)
+    disc, entries = image_entries(image)
+    try:
         writer = zarchive.ZArchiveWriter(partial)
         try:
             for path, _, _, is_directory in entries:
@@ -67,11 +60,13 @@ def write_archive(image, partial):
             files = sorted((e for e in entries if not e[3]), key=lambda e: (e[1], e[0]))
             for path, sector, size, _ in files:
                 start = sector * xdvdfs.SECTOR
-                writer.add_file(path, (read(start + at, min(CHUNK, size - at)) for at in range(0, size, CHUNK)))
+                writer.add_file(path, (disc.read(start + at, min(CHUNK, size - at)) for at in range(0, size, CHUNK)))
             writer.close()
         except BaseException:
             writer.abort()
             raise
+    finally:
+        disc.close()
     return len(files)
 
 
@@ -81,30 +76,25 @@ def convert(image, output, log=print):
     log(f"{output.name}: {count} files, {os.path.getsize(image)} -> {os.path.getsize(output)} bytes")
 
 
-def virtual_disc(reader):
-    dirs = [p for p, n in reader.walk() if not n.is_file]
-    files = sorted(((p, n.size, n.offset) for p, n in reader.walk() if n.is_file), key=lambda f: f[2])
-    return xdvdfs.VirtualDisc(files, reader.read, directories=dirs)
-
-
 def verify(image, archive):
     """Compare every file in the image with the same file read back through the virtual disc."""
-    handle, offset, entries = image_entries(image)
-    original = {p.upper(): (s, n) for p, s, n, d in entries if not d}
-    disc = virtual_disc(zarchive.ZArchiveReader(archive))
-    rebuilt = {p.upper(): (s, n) for p, s, n, d in xdvdfs.walk(disc.read) if not d}
-    if original.keys() != rebuilt.keys():
-        raise ValueError(f"file lists differ: {sorted(original.keys() ^ rebuilt.keys())[:10]}")
-    read_image = image_reader(handle, offset)
-    for path, (sector, size) in original.items():
-        new_sector, new_size = rebuilt[path]
-        start, new_start = sector * xdvdfs.SECTOR, new_sector * xdvdfs.SECTOR
-        if size != new_size or any(
-                read_image(start + at, min(CHUNK, size - at)) != disc.read(new_start + at, min(CHUNK, size - at))
-                for at in range(0, size, CHUNK)):
-            raise ValueError(f"{path} differs")
-    handle.close()
-    return len(original)
+    disc_src, entries = image_entries(image)
+    try:
+        original = {p.upper(): (s, n) for p, s, n, d in entries if not d}
+        disc = library.ArchiveDisc(archive)
+        rebuilt = {p.upper(): (s, n) for p, s, n, d in xdvdfs.walk(disc.read) if not d}
+        if original.keys() != rebuilt.keys():
+            raise ValueError(f"file lists differ: {sorted(original.keys() ^ rebuilt.keys())[:10]}")
+        for path, (sector, size) in original.items():
+            new_sector, new_size = rebuilt[path]
+            start, new_start = sector * xdvdfs.SECTOR, new_sector * xdvdfs.SECTOR
+            if size != new_size or any(
+                    disc_src.read(start + at, min(CHUNK, size - at)) != disc.read(new_start + at, min(CHUNK, size - at))
+                    for at in range(0, size, CHUNK)):
+                raise ValueError(f"{path} differs")
+        return len(original)
+    finally:
+        disc_src.close()
 
 
 def main(argv):

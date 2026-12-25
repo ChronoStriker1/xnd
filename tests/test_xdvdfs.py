@@ -275,7 +275,7 @@ class ConvertTest(unittest.TestCase):
             image.write_bytes(source.read(0, source.size))
             zar_convert.convert(image, archive, log=lambda *_: None)
             self.assertEqual(zar_convert.verify(image, archive), 2)
-            disc = zar_convert.virtual_disc(zar_convert.zarchive.ZArchiveReader(archive))
+            disc = zar_convert.library.ArchiveDisc(archive)
             for path in ("empty", "media/sounds", "one/two/three"):
                 self.assertEqual(lookup(disc.read, path), (0, 0))
 
