@@ -234,6 +234,24 @@ class WebUITest(unittest.TestCase):
             self.req("POST", "/api/games/0/override", {"igdb_id": "not-an-int"})
         self.assertEqual(ctx.exception.code, 400)
 
+    def test_malformed_cheat_pack_types_return_400_without_leaving_tmp(self):
+        bad_packs = [
+            '{"cheats":["x"]}',
+            '{"cheats":null}',
+            '{"cheats":[{"name":"A","memory":null}]}',
+            '{"cheats":[{"name":"A","memory":["x"]}]}',
+            '{"cheats":[{"name":"A","xbe_patches":null}]}',
+            '{"cheats":[{"name":"A","xbe_patches":[123]}]}',
+        ]
+        tmp_file = self.meta.cache / "cheats" / "53450036.json.tmp"
+        for raw in bad_packs:
+            with self.subTest(raw=raw):
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    self.req("POST", "/api/cheats/53450036", {"json": raw})
+                self.assertEqual(ctx.exception.code, 400)
+                self.assertTrue(json.loads(ctx.exception.read())["error"])
+                self.assertFalse(tmp_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

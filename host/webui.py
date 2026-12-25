@@ -1154,10 +1154,9 @@ def make_handler(get_games, metadata, reload_library, activity, log=None, teleme
                         tmp.write_text(json.dumps(parsed_pack, indent=2), encoding="utf-8")
                         cheats_mod._parse_json_file(tmp)
                         tmp.replace(cheat_dir / f"{tid_str}.json")
-                    except (ValueError, OSError) as exc:
+                    except (ValueError, TypeError, AttributeError, OSError) as exc:
                         tmp = cheat_dir / f"{tid_str}.json.tmp"
-                        if tmp.exists():
-                            tmp.unlink()
+                        tmp.unlink(missing_ok=True)
                         self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                         return
                 elif "patch_name" in body and "patch_base64" in body:

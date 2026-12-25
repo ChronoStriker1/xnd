@@ -234,6 +234,8 @@ def apply_xbe_patches(xbe_bytes, patches, recompute_hashes=False):
 
 def _parse_json_file(path, folder_title_id=None):
     raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path.name}: cheat pack must be a JSON object")
     tid_str = raw.get("title_id")
     if tid_str is not None:
         title_id = int(str(tid_str).strip(), 16)
@@ -245,25 +247,40 @@ def _parse_json_file(path, folder_title_id=None):
             raise ValueError(f"{path.name}: missing title_id")
         title_id = int(m.group(1), 16)
 
+    raw_cheats = raw.get("cheats", [])
+    if not isinstance(raw_cheats, list):
+        raise ValueError(f"{path.name}: 'cheats' must be a list")
     entries = []
-    for item in raw.get("cheats", []):
+    for item in raw_cheats:
+        if not isinstance(item, dict):
+            raise ValueError(f"{path.name}: each cheat must be an object")
         name = str(item.get("name", "")).strip()
         if not name:
             continue
         desc = str(item.get("description", "")).strip()
+        raw_xbe = item.get("xbe_patches", [])
+        if not isinstance(raw_xbe, list):
+            raise ValueError(f"{path.name}: 'xbe_patches' must be a list")
         xbe_patches = []
-        for p in item.get("xbe_patches", []):
+        for p in raw_xbe:
+            if not isinstance(p, dict):
+                raise ValueError(f"{path.name}: each xbe_patch must be an object")
             if "find" in p and "replace" in p:
                 xbe_patches.append(XbePatch("pattern", find=_parse_hex(p["find"]), replace=_parse_hex(p["replace"])))
             elif "offset" in p and ("bytes" in p or "replace" in p):
                 rep = _parse_hex(p.get("bytes", p.get("replace")))
                 xbe_patches.append(XbePatch("offset", offset=_parse_int(p["offset"]), replace=rep))
             elif "ips" in p:
-                xbe_patches.append(XbePatch("ips", raw=(path.parent / p["ips"]).read_bytes()))
+                xbe_patches.append(XbePatch("ips", raw=(path.parent / str(p["ips"])).read_bytes()))
             elif "bps" in p:
-                xbe_patches.append(XbePatch("bps", raw=(path.parent / p["bps"]).read_bytes()))
+                xbe_patches.append(XbePatch("bps", raw=(path.parent / str(p["bps"])).read_bytes()))
+        raw_mem = item.get("memory", [])
+        if not isinstance(raw_mem, list):
+            raise ValueError(f"{path.name}: 'memory' must be a list")
         mem_ops = []
-        for m in item.get("memory", []):
+        for m in raw_mem:
+            if not isinstance(m, dict):
+                raise ValueError(f"{path.name}: each memory op must be an object")
             op_name = str(m.get("op", "")).strip().lower()
             if op_name not in MEM_OPS:
                 raise ValueError(f"{path.name}: unknown memory op {op_name!r}")
