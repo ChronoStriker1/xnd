@@ -25,7 +25,7 @@ import zlib
 SECTOR = 2048
 XDVDFS_MAGIC = b"MICROSOFT*XBOX*MEDIA"
 REDUMP_GAME_PARTITION = 0x18300000
-IMAGE_SUFFIXES = {".iso", ".xiso", ".zar", ".cci"}
+IMAGE_SUFFIXES = {".iso", ".xiso", ".chd", ".cci"}
 GAME_FLAG_REGION_MASK = 0x7
 GAME_FLAG_COVER_TAG_MASK = 0x7FFFFFF8
 GAME_FLAG_HAS_CHEATS = 0x80000000
@@ -110,28 +110,6 @@ class PartitionFile:
         self._buf = data
         self._buf_off = offset
         return data[:length]
-
-
-class ArchiveDisc:
-    """An XDVDFS disc built on the fly from the files in a ZArchive."""
-
-    kind = 2
-    crc32 = 0
-
-    def __init__(self, path):
-        import xdvdfs
-        import zarchive
-        self.path = path
-        self.archive = zarchive.ZArchiveReader(path)
-        nodes = list(self.archive.walk())
-        dirs = [p for p, n in nodes if not n.is_file]
-        files = sorted(((p, n.size, n.offset) for p, n in nodes if n.is_file), key=lambda f: f[2])
-        self.disc = xdvdfs.VirtualDisc(files, self.archive.read, directories=dirs)
-        self.size = self.disc.size
-        self.default_xbe = next((n for p, n in nodes if p.lower() == "default.xbe"), None)
-
-    def read(self, offset, length):
-        return self.disc.read(offset, length)
 
 
 class FolderDisc:
@@ -254,8 +232,8 @@ class Game:
         if self.path.is_dir():
             return "FOLDER"
         suf = self.path.suffix.lower()
-        if suf == ".zar":
-            return "ZAR"
+        if suf == ".chd":
+            return "CHD"
         if suf == ".cci":
             return "CCI"
         return "ISO"
@@ -336,13 +314,19 @@ def probe_image(path):
         with disc.default_xbe_path.open("rb") as fh:
             xbe = fh.read(1 << 20)
         return (disc, *read_certificate(xbe))
-    if path.suffix.lower() == ".zar":
-        disc = ArchiveDisc(path)
-        if disc.default_xbe is None:
+    if path.suffix.lower() == ".chd":
+        import chd
+        disc = chd.CHDDisc(path)
+        offset = game_partition(disc.read, disc.size)
+        if offset is None:
             return None
-        xbe = disc.archive.read(disc.default_xbe.offset, min(disc.default_xbe.size, 1 << 20))
-        disc.archive.cache.clear()
-        return (disc, *read_certificate(xbe))
+        disc.partition_offset = offset
+        disc.size -= offset
+        entry = find_default_xbe(disc.read)
+        if entry is None:
+            return None
+        xbe_offset, size = entry
+        return (disc, *read_certificate(disc.read(xbe_offset, min(size, 1 << 20))))
     if path.suffix.lower() == ".cci":
         import cci
         raw_disc = cci.CCIDisc(path, 0)
@@ -378,11 +362,11 @@ def probe_image(path):
 
 
 def archive_entry(probed):
-    return [probed[0].size, *probed[1:], probed[0].archive.digest]
+    return [probed[0].size, *probed[1:], probed[0].digest]
 
 
 class IndexedArchive:
-    kind = ArchiveDisc.kind
+    kind = 2
     crc32 = 0
 
     def __init__(self, path, entry, store):
@@ -422,8 +406,8 @@ class IndexedArchive:
 @functools.cache
 def index_layout():
     import xdvdfs
-    import zarchive
-    return "".join(map(inspect.getsource, (xdvdfs, zarchive, ArchiveDisc, probe_image, read_certificate, archive_entry)))
+    import chd
+    return "".join(map(inspect.getsource, (xdvdfs, chd, probe_image, read_certificate, archive_entry)))
 
 
 def index_digest(body):
@@ -449,7 +433,7 @@ def probe_indexed(path, stamp, index, store):
     entry = index.get(str(path), [])
     if entry[:3] != stamp:
         probed = probe_image(path)
-        if probed is None or probed[0].kind != ArchiveDisc.kind:
+        if probed is None or not hasattr(probed[0], "digest"):
             return probed
         entry = [*stamp, *archive_entry(probed)]
     return IndexedArchive(path, entry, store), *entry[4:7]
@@ -923,7 +907,7 @@ def image_files(folders):
                     continue
                 if suf == ".cci" and cci.is_secondary_split(path):
                     continue
-                if suf != ".zar" and path.with_suffix(".zar").is_file():
+                if suf != ".chd" and path.with_suffix(".chd").is_file():
                     continue
                 resolved = path.resolve()
                 if resolved in seen:

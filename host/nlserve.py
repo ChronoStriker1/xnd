@@ -650,7 +650,7 @@ def main(argv=None):
     parser.add_argument("--igdb-credentials", type=Path,
                         help="file with an IGDB (Twitch) client ID and secret on separate lines")
     parser.add_argument("--offline", action="store_true", help="use only cached game information")
-    parser.add_argument("--zar-out", type=Path, help="writable output directory for web UI .iso -> .zar conversions")
+    parser.add_argument("--chd-out", type=Path, help="writable output directory for web UI .iso -> .chd conversions")
     args = parser.parse_args(argv)
 
     with Server((args.bind, args.port), None, args.log, args.trace) as server:
@@ -666,7 +666,7 @@ def main(argv=None):
             cheat_write_dir = cache_dir / "cheats"
             cheat_write_dir.mkdir(parents=True, exist_ok=True)
             cheat_folders = list(args.cheats) + [cheat_write_dir]
-            zar_out_dir = args.zar_out or (cache_dir / "zar")
+            chd_out_dir = args.chd_out or (cache_dir / "chd")
             load_into, sync_refresh, patch_handler = make_library_controllers(
                 args.library, metadata, server.log, cheat_folders, min_refresh_interval=10.0, activity=activity)
             refresh = make_async_refresher(sync_refresh, server.log)
@@ -680,7 +680,7 @@ def main(argv=None):
                     args.bind, args.web_port, load_into.get_games, metadata,
                     lambda: load_into(volumes), activity=activity, log=server.log,
                     telemetry=telemetry, get_cheats=load_into.get_cheats,
-                    cheat_write_dir=cheat_write_dir, zar_out_dir=zar_out_dir)
+                    cheat_write_dir=cheat_write_dir, chd_out_dir=chd_out_dir)
                 summary["web_port"] = web_server.server_address[1]
         else:
             server.image = FileImage(args.image) if args.image else PatternImage(args.pattern)

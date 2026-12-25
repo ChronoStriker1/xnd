@@ -93,11 +93,11 @@ def game_to_dict(game, metadata, cheats_by_title=None):
 
 
 class _ConvertManager:
-    """Single-job background .iso -> .zar converter with verification."""
+    """Single-job background .iso -> .chd converter with verification."""
 
-    def __init__(self, zar_out_dir=None, reload_library=None, log=None):
+    def __init__(self, chd_out_dir=None, reload_library=None, log=None):
         self._lock = threading.Lock()
-        self.zar_out_dir = Path(zar_out_dir) if zar_out_dir else None
+        self.chd_out_dir = Path(chd_out_dir) if chd_out_dir else None
         self.reload_library = reload_library
         self.log = log
         self._state = {
@@ -119,17 +119,17 @@ class _ConvertManager:
 
     def start(self, game):
         if game.format != "ISO" or not game.path.is_file():
-            raise ValueError("only .iso/.xiso files can be converted to .zar")
+            raise ValueError("only .iso/.xiso files can be converted to .chd")
         with self._lock:
             if self._state["running"]:
                 raise RuntimeError("a conversion job is already running")
             if os.access(game.path.parent, os.W_OK):
-                out_path = game.path.with_suffix(".zar")
-            elif self.zar_out_dir is not None:
-                self.zar_out_dir.mkdir(parents=True, exist_ok=True)
-                out_path = self.zar_out_dir / (game.path.stem + ".zar")
+                out_path = game.path.with_suffix(".chd")
+            elif self.chd_out_dir is not None:
+                self.chd_out_dir.mkdir(parents=True, exist_ok=True)
+                out_path = self.chd_out_dir / (game.path.stem + ".chd")
             else:
-                raise OSError("library directory is read-only and no --zar-out directory is configured")
+                raise OSError("library directory is read-only and no --chd-out directory is configured")
             self._state = {
                 "running": True,
                 "volume": game.volume,
@@ -145,21 +145,21 @@ class _ConvertManager:
 
         def worker():
             try:
-                import zar_convert
-                with zar_convert.partial_file(out_path) as partial:
-                    zar_convert.write_archive(game.path, partial)
+                import chd_convert
+                with chd_convert.partial_file(out_path) as partial:
+                    chd_convert.write_archive(game.path, partial)
                     with self._lock:
                         self._state["stage"] = "verifying"
                         self._state["dst_size"] = partial.stat().st_size
-                    files_ok = zar_convert.verify(game.path, partial)
+                    chd_convert.verify(game.path, partial)
                 with self._lock:
                     self._state["running"] = False
-                    self._state["stage"] = f"done ({files_ok} files verified)"
+                    self._state["stage"] = "done (verified)"
                     self._state["verified"] = True
                     self._state["finished_at"] = time.time()
                 if self.log:
-                    self.log({"event": "zar-converted", "source": game.path.name, "output": str(out_path),
-                              "files": files_ok, "dst_size": out_path.stat().st_size})
+                    self.log({"event": "chd-converted", "source": game.path.name, "output": str(out_path),
+                              "dst_size": out_path.stat().st_size})
                 if self.reload_library:
                     self.reload_library()
             except Exception as exc:
@@ -169,7 +169,7 @@ class _ConvertManager:
                     self._state["error"] = str(exc)
                     self._state["finished_at"] = time.time()
                 if self.log:
-                    self.log({"event": "zar-convert-error", "source": game.path.name, "error": str(exc)})
+                    self.log({"event": "chd-convert-error", "source": game.path.name, "error": str(exc)})
 
         threading.Thread(target=worker, daemon=True).start()
         return self.snapshot()
@@ -316,7 +316,7 @@ textarea.code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:
       <h2 id="mTitle">Edit Game</h2>
       <span id="mSerial" class="pill"></span>
       <span id="mFormat" class="pill blue"></span>
-      <button id="convertBtn" style="display:none" onclick="startConvert()">Convert ISO → ZAR</button>
+      <button id="convertBtn" style="display:none" onclick="startConvert()">Convert ISO → CHD</button>
       <button onclick="closeModal()">Close</button>
     </div>
     <div class="modal-tabs">
@@ -419,7 +419,7 @@ function fmtBytes(n){
 }
 
 function cleanQueryFromFilename(name){
-  return name.replace(/\.(iso|xiso|zar|cci)$/i,'')
+  return name.replace(/\.(iso|xiso|chd|cci)$/i,'')
     .replace(/\s*\([^)]*\)/g,'')
     .replace(/\s*\[[^\]]*\]/g,'')
     .replace(/\s*-\s*/g,' ')
@@ -473,10 +473,10 @@ async function pollStatus(){
     const cv = st.convert || {};
     if(cv.running){
       cp.style.display = 'inline-block';
-      cp.textContent = `ZAR: ${cv.stage} ${cv.file}`;
+      cp.textContent = `CHD: ${cv.stage} ${cv.file}`;
     } else if(cv.stage && cv.stage !== 'idle'){
       cp.style.display = 'inline-block';
-      cp.textContent = cv.error ? `ZAR failed: ${cv.error}` : `ZAR: ${cv.file} → ${cv.stage}`;
+      cp.textContent = cv.error ? `CHD failed: ${cv.error}` : `CHD: ${cv.file} → ${cv.stage}`;
     } else {
       cp.style.display = 'none';
     }
@@ -741,7 +741,7 @@ async function startConvert(){
   if(!CURRENT) return;
   try{
     const data = await api('POST', '/api/convert', {volume: CURRENT.volume}, 'Conversion failed');
-    toast(`Started ISO → ZAR conversion to ${data.output}`);
+    toast(`Started ISO → CHD conversion to ${data.output}`);
     pollStatus();
   } catch(e){ toast('Error: ' + e.message, 5000); }
 }
@@ -915,8 +915,8 @@ def _serialize_cheat(entry):
 
 
 def make_handler(get_games, metadata, reload_library, activity, telemetry, log=None, get_cheats=None,
-                 cheat_write_dir=None, zar_out_dir=None):
-    converter = _ConvertManager(zar_out_dir=zar_out_dir, reload_library=reload_library, log=log)
+                 cheat_write_dir=None, chd_out_dir=None):
+    converter = _ConvertManager(chd_out_dir=chd_out_dir, reload_library=reload_library, log=log)
     cheat_dir = Path(cheat_write_dir) if cheat_write_dir else metadata.cache / "cheats"
 
     class WebHandler(BaseHTTPRequestHandler):
@@ -1212,9 +1212,9 @@ def make_handler(get_games, metadata, reload_library, activity, telemetry, log=N
 
 
 def start_web_server(bind, port, get_games, metadata, reload_library, telemetry, activity=None, log=None,
-                     get_cheats=None, cheat_write_dir=None, zar_out_dir=None):
+                     get_cheats=None, cheat_write_dir=None, chd_out_dir=None):
     handler = make_handler(get_games, metadata, reload_library, activity, telemetry, log=log,
-                           get_cheats=get_cheats, cheat_write_dir=cheat_write_dir, zar_out_dir=zar_out_dir)
+                           get_cheats=get_cheats, cheat_write_dir=cheat_write_dir, chd_out_dir=chd_out_dir)
     server = ThreadingHTTPServer((bind, port), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

@@ -8,16 +8,19 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "host"))
 
 import cci
+import chd_convert
 import cheats
 import library
 import nlserve
 import webui
 import xdvdfs
+from chd_fixture import fake_chdman
 from test_library import make_fake_xbe
 
 
@@ -154,7 +157,7 @@ class TestFolderDiscAndMultiDisc(unittest.TestCase):
         self.assertEqual(library.parse_disc_number("Dr. Muto (Disc 1)"), ("dr. muto", 1))
         self.assertEqual(library.parse_disc_number("Dr. Muto (Disc 2)"), ("dr. muto", 2))
         self.assertEqual(library.parse_disc_number("Dr. Muto (Disc 1).iso"), ("dr. muto", 1))
-        self.assertEqual(library.parse_disc_number("Dr. Muto (Disc 2).ZAR"), ("dr. muto", 2))
+        self.assertEqual(library.parse_disc_number("Dr. Muto (Disc 2).CHD"), ("dr. muto", 2))
         g1 = library.Game(Path("/games/Dr. Muto (Disc 1)"), None, 1, "Dr. Muto", 1, library.GameInfo())
         g2 = library.Game(Path("/games/Dr. Muto (Disc 2)"), None, 1, "Dr. Muto", 1, library.GameInfo())
         library.assign_disc_groups([g1, g2])
@@ -209,7 +212,7 @@ class TestDiscoveryTelemetryAndWebUI(unittest.TestCase):
             srv = webui.start_web_server(
                 "127.0.0.1", 0, load_into.get_games, meta, lambda: load_into(volumes),
                 activity=activity, telemetry=tel, get_cheats=load_into.get_cheats,
-                cheat_write_dir=cheat_dir, zar_out_dir=cache_dir / "zar")
+                cheat_write_dir=cheat_dir, chd_out_dir=cache_dir / "chd")
             base = f"http://127.0.0.1:{srv.server_address[1]}"
             try:
                 with urllib.request.urlopen(f"{base}/api/status") as r:
@@ -282,23 +285,24 @@ class TestDiscoveryTelemetryAndWebUI(unittest.TestCase):
                     urllib.request.urlopen(bad_req)
                 self.assertEqual(ctx.exception.code, 400)
 
-                # 3. Convert ISO -> ZAR and wait for verification
+                # 3. Convert ISO -> CHD and wait for verification
                 conv_req = urllib.request.Request(
                     f"{base}/api/convert",
                     data=json.dumps({"volume": 0}).encode(),
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-                with urllib.request.urlopen(conv_req) as r:
-                    self.assertEqual(r.status, 202)
-                for _ in range(50):
-                    with urllib.request.urlopen(f"{base}/api/status") as r:
-                        cs = json.loads(r.read())["convert"]
-                    if not cs["running"]:
-                        break
-                    time.sleep(0.05)
+                with mock.patch.object(chd_convert.subprocess, "run", fake_chdman):
+                    with urllib.request.urlopen(conv_req) as r:
+                        self.assertEqual(r.status, 202)
+                    for _ in range(50):
+                        with urllib.request.urlopen(f"{base}/api/status") as r:
+                            cs = json.loads(r.read())["convert"]
+                        if not cs["running"]:
+                            break
+                        time.sleep(0.05)
                 self.assertTrue(cs["verified"], cs)
-                self.assertTrue((lib_dir / "OutRun (USA).zar").is_file())
+                self.assertTrue((lib_dir / "OutRun (USA).chd").is_file())
             finally:
                 srv.shutdown()
                 srv.server_close()

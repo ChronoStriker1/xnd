@@ -12,9 +12,11 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import library  # noqa: E402
 import nlserve  # noqa: E402
 import webui  # noqa: E402
+from chd_fixture import write_chd  # noqa: E402
 
 
 def make_fake_xbe(title_id=0x53450036, title="Test Game", regions=1):
@@ -68,20 +70,32 @@ class LibraryTest(unittest.TestCase):
     def test_not_an_xbox_image(self):
         self.assertIsNone(self.probe(bytes(40 * 2048)))
 
-    def test_probe_zar_serves_the_same_xbe(self):
-        import zar_convert
+    def test_probe_chd_serves_the_same_xbe(self):
         with tempfile.TemporaryDirectory() as folder:
-            image = Path(folder) / "game.iso"
             data = fake_xiso(0x41540001, "Touge R (JPN)", 7)
-            image.write_bytes(data)
-            zar_convert.convert(image, Path(folder) / "game.zar", log=lambda *_: None)
-            disc, *cert = library.probe_image(Path(folder) / "game.zar")
-            self.assertEqual(len(disc.archive.cache), 0)
+            write_chd(Path(folder) / "game.chd", data)
+            disc, *cert = library.probe_image(Path(folder) / "game.chd")
             self.assertEqual(cert, [0x41540001, "Touge R (JPN)", 7])
             xbe = data[35 * 2048:35 * 2048 + 0x400]
             import xdvdfs
             entry = {p: (s, n) for p, s, n, _ in xdvdfs.walk(disc.read)}["default.xbe"]
             self.assertEqual(disc.read(entry[0] * 2048, entry[1]), xbe)
+
+    def test_probe_redump_layout_in_a_chd(self):
+        game = fake_xiso(0x46530003, "ThousandLand", 2)
+        with (tempfile.TemporaryDirectory() as folder,
+              mock.patch.object(library, "REDUMP_GAME_PARTITION", 0x100000)):
+            path = Path(folder) / "game.chd"
+            write_chd(path, bytes(0x100000) + game)
+            disc, *cert = library.probe_image(path)
+            self.assertEqual((disc.size, *cert), (36 * 2048, 0x46530003, "ThousandLand", 2))
+            self.assertEqual(disc.read(0, disc.size), game)
+
+    def test_chd_without_a_game_is_not_an_xbox_image(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "movie.chd"
+            write_chd(path, bytes(40 * 2048))
+            self.assertIsNone(library.probe_image(path))
 
     def test_catalog_layout(self):
         info = library.GameInfo(title="Touge R", region="Japan", release_date="2002-01-24")
@@ -143,9 +157,9 @@ class LibraryTest(unittest.TestCase):
             (Path(a) / "notes.txt").write_bytes(b"n")
             (Path(a) / "half.iso.part").write_bytes(b"p")
             (Path(b) / "link.iso").symlink_to(Path(a) / "alpha.XISO")
-            (Path(a) / "sub" / "Zeta.zar").write_bytes(b"z")
+            (Path(a) / "sub" / "Zeta.chd").write_bytes(b"z")
             names = [p.name for p in library.image_files([a, b])]
-            self.assertEqual(names, ["alpha.XISO", "Zeta.zar"])
+            self.assertEqual(names, ["alpha.XISO", "Zeta.chd"])
 
     def lookup(self, files, xbe_regions):
         with tempfile.TemporaryDirectory() as cache:

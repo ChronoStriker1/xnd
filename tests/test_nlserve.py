@@ -116,26 +116,6 @@ class UdpTest(unittest.TestCase):
         self.assertEqual(status(nlserve.udp_replies(volumes, self.request(2, 4, 16, 0, volume=5))), 1)
         self.assertIsNone(nlserve.udp_replies(volumes, b"NLU1" + bytes(24)))
 
-    def test_damaged_zar_block_is_an_io_error(self):
-        import library
-        import zarchive
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "damaged.zar"
-            writer = zarchive.ZArchiveWriter(path)
-            writer.add_file("default.xbe", [bytes(65536)])
-            writer.close()
-            with path.open("r+b") as handle:
-                handle.write(bytes(8))
-            image = library.ArchiveDisc(path)
-            offset = image.size - 65536
-            reply, = nlserve.udp_replies({0: image}, struct.pack("<4sIIIQI", b"NLU2", 2, 7, 2048, offset, 0))
-            self.assertEqual(struct.unpack("<4sIiII", reply), (b"NLU2", 7, 3, 0, 2048))
-            status, body, reason = nlserve.handle_request(image, 2, 2048, offset, b"")
-            self.assertEqual((status, body), (3, b""))
-            self.assertIn("block 0 is damaged", reason)
-            self.assertEqual(len(image.archive.cache), 0)
-            self.assertFalse(image.archive.lock.locked())
-
     def test_loop_answers_after_failed_reads_and_sends(self):
         class BrokenImage:
             size, kind, crc32 = 4096, 1, 0

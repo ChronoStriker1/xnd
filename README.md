@@ -1,6 +1,6 @@
 # XND (Xbox Network Disc)
 
-XND (Xbox Network Disc) is a resident network virtual DVD drive and Virtual NIC multiplexer for a softmodded original Xbox — no modchip or RAM upgrade required. A stock 64 MB console mounts and streams retail Xbox game images (`.iso`, `.xiso`, compressed `.zar`, Cerbios `.cci` including split `.1.cci`/`.2.cci`, and extracted game folders) live over Ethernet from a host server while games run normally with local saves, cache partitions, and concurrent Xbox networking / System Link via Virtual NIC multiplexing.
+XND (Xbox Network Disc) is a resident network virtual DVD drive and Virtual NIC multiplexer for a softmodded original Xbox — no modchip or RAM upgrade required. A stock 64 MB console mounts and streams retail Xbox game images (`.iso`, `.xiso`, compressed `.chd`, Cerbios `.cci` including split `.1.cci`/`.2.cci`, and extracted game folders) live over Ethernet from a host server while games run normally with local saves, cache partitions, and concurrent Xbox networking / System Link via Virtual NIC multiplexing.
 
 On the development console (Xbox v1.6, kernel `5838`, Rocky5 softmod `v1.2.1` with NKPatcher `NKP-V11_U04`, 64 MiB RAM), over 15 retail titles — including XDK 5849 / Xbox Live-enabled games (*Halo 2* with live System Link UDP `3074` LAN traffic, *Call of Duty 3*, *Midnight Club 3: DUB Edition REMIX*, *Capcom vs. SNK 2 EO*, *OutRun 2*, *OutRun 2006: Coast 2 Coast*, *Metal Wolf Chaos*) and heavy offline/DVD-9 titles (*Metal Gear Solid 2: Substance*, *Silent Hill 4: The Room*, *Star Wars: KOTOR II*, *Halo CE*, *Burnout 2*, *Tomb Raider: Legend*) — boot and run into live gameplay over UDP NLU2, with clean in-game reset and clean module unload back to the dashboard. See [docs/results/](docs/results/). Multi-kernel NKPatcher hook sites for retail kernels `3944`, `4034`, `4817`, `5101`, `5530`, `5713`, and `5838` are built in (hardware-verified on `5838`).
 
@@ -24,40 +24,40 @@ This runs the server tests, then verifies each research file against its recorde
 
 ## Run the server in Docker
 
-The server image needs only Python and `ffmpeg`. On the host that holds the games:
+The server image needs only Python, `ffmpeg` and `chdman`. On the host that holds the games:
 
 1. Copy `.env.example` to `.env` next to `compose.yaml` and set the library folders, the cache folder and the IGDB client ID and secret. `.env` is ignored by Git; never commit it.
 2. From a checkout, run `tools/deploy_compose.sh <ssh host> <folder>`. It copies the tracked server files to the folder and runs `docker compose -p xnd up -d --build`.
 
-The container uses host networking so the console can reach UDP and TCP port 37100 directly. It mounts both library folders read-only and runs as `PUID:PGID` (99:100, Unraid's `nobody:users`, by default). Images can be uncompressed XISO/Redump `.iso` files or ZArchive `.zar` files; unpack ZIP archives first.
+The container uses host networking so the console can reach UDP and TCP port 37100 directly. It mounts both library folders read-only and runs as `PUID:PGID` (99:100, Unraid's `nobody:users`, by default). Images can be uncompressed XISO/Redump `.iso` files or CHD `.chd` files; unpack ZIP archives first.
 
 On Unraid with the Compose Manager plugin, register the folder as an indirect project so it appears in the Docker tab and starts with the array: create `/boot/config/plugins/compose.manager/projects/xnd/` containing `indirect` (the folder path), `indirect_mode` (`folder`), `name` and `project_name` (`xnd`), and `autostart` (`true`).
 
 ## Pick a game from the network
 
-Put XISO, Redump `.iso`, ZArchive `.zar`, Cerbios `.cci` (single or split `.1.cci`/`.2.cci`), or extracted game folders (containing `default.xbe`) in one or more folders and serve them. When a folder holds both `name.iso` and `name.zar`, only the `.zar` is served.
+Put XISO, Redump `.iso`, CHD `.chd`, Cerbios `.cci` (single or split `.1.cci`/`.2.cci`), or extracted game folders (containing `default.xbe`) in one or more folders and serve them. When a folder holds both `name.iso` and `name.chd`, only the `.chd` is served.
 
-`.zar` files are [ZArchive](https://github.com/Exzap/ZArchive) archives: the game's files compressed with zstd. The server builds an XDVDFS disc from the archive (or extracted folder) on the fly, keeping files in disc order. `.cci` images are decoded sector-by-sector with a built-in pure-Python LZ4 block decompressor (no third-party packages). Convert and check an image with:
+`.chd` files are MAME CHD version 5 DVD images of an XISO or Redump image, made with `chdman createdvd`. The server reads them itself, with any of the `lzma`, `zlib`, `huff`, `flac` and `zstd` codecs. It refuses images made with `createcd`, uncompressed CHDs and CHDs that need a parent. For an extracted folder it builds an XDVDFS disc on the fly. `.cci` images are decoded sector-by-sector with a built-in pure-Python LZ4 block decompressor (no third-party packages). Convert and check an image with:
 
 ```sh
-python3 host/zar_convert.py convert game.iso          # writes game.zar
-python3 host/zar_convert.py verify game.iso game.zar  # compares every file
+python3 host/chd_convert.py convert game.iso          # writes and verifies game.chd
+python3 host/chd_convert.py verify game.iso game.chd  # compares every byte
 ```
 
-Both need Python 3.14 or newer for `compression.zstd`; the Docker image uses 3.14. To convert on the server, run them in the container or use the built-in Web UI's one-click **Convert ISO → ZAR** button.
+Conversion needs `chdman` 0.262 or newer (package `mame-tools`) and uses zstd with 64 KiB hunks, which reads much faster than `chdman`'s default settings. The original image is kept. Reading `.chd` files needs Python 3.14 or newer for `compression.zstd`; the Docker image has both. To convert on the server, run them in the container or use the built-in Web UI's one-click **Convert ISO → CHD** button.
 
 ```sh
 python3 host/nlserve.py --library ~/xbox-games --igdb-credentials ~/.config/xnd/igdb \
   --trace --log local/runs/server.jsonl
 ```
 
-The server reads each image's `default.xbe` certificate for its title ID, turns that into a serial such as `AT-001`, and looks the game up in [xemu's xdb](https://github.com/xemu-project/xdb) (name, region, cover), [GameDB-XBOX](https://github.com/niemasd/GameDB-XBOX) (release date) and, with credentials, [IGDB](https://api-docs.igdb.com/) (genres, developer, publisher, summary, box art). Downloads are cached under `~/.cache/xnd/metadata`; `--offline` uses only the cache. The same folder holds `images.idx`, what the last scan learned from each `.zar`, so a restart opens only new or changed archives; delete it to force a full scan. The IGDB credentials file holds a Twitch client ID and secret on separate lines and must stay out of the repository. Covers are scaled with `ffmpeg` when it is installed.
+The server reads each image's `default.xbe` certificate for its title ID, turns that into a serial such as `AT-001`, and looks the game up in [xemu's xdb](https://github.com/xemu-project/xdb) (name, region, cover), [GameDB-XBOX](https://github.com/niemasd/GameDB-XBOX) (release date) and, with credentials, [IGDB](https://api-docs.igdb.com/) (genres, developer, publisher, summary, box art). Downloads are cached under `~/.cache/xnd/metadata`; `--offline` uses only the cache. The same folder holds `images.idx`, what the last scan learned from each `.chd`, so a restart opens only new or changed archives; delete it to force a full scan. The IGDB credentials file holds a Twitch client ID and secret on separate lines and must stay out of the repository. Covers are scaled with `ffmpeg` when it is installed.
 
 Enable the built-in web UI with `--web-port 37180` (enabled by default in `compose.yaml` via `WEB_PORT=37180`) to:
 - Monitor **live console telemetry** (`/api/status`: active game, reads, MB streamed, throughput, Virtual NIC TX/RX & state, resends/errors, and live traces)
-- Search IGDB, fix mismatched titles or multi-disc games sharing a Title ID, edit metadata fields, upload custom covers, and view format (`ISO`/`ZAR`/`CCI`/`FOLDER`) and multi-disc badges
+- Search IGDB, fix mismatched titles or multi-disc games sharing a Title ID, edit metadata fields, upload custom covers, and view format (`ISO`/`CHD`/`CCI`/`FOLDER`) and multi-disc badges
 - Manage **cheats & patches** per Title ID (upload `.ips`/`.bps` patches or edit JSON cheat packs directly in the browser, saved to a writable `<cache>/cheats` overlay even when `/cheats` is mounted read-only)
-- Run verified background **`.iso` → `.zar` conversions** (`--zar-out` or alongside source when writable)
+- Run verified background **`.iso` → `.chd` conversions** (`--chd-out` or alongside source when writable)
 
 To put the picker on the dashboard, copy `build/netlaunch/default.xbe`, the two DejaVu fonts and a `netlaunch.txt` to `E:\Applications\XND` (`host/xbox_deploy.py --root /E/Applications/XND`). The Rocky5 dashboard lists it under Applications.
 
@@ -79,7 +79,7 @@ Picker controls:
 
 ## Cheats and patches
 
-XND supports per-game static XBE patches (served in RAM without modifying your `.iso`/`.zar` images on disk) and live kernel memory cheats (applied every 50 ms from `netdisk`'s worker thread via `MmMapIoSpace`).
+XND supports per-game static XBE patches (served in RAM without modifying your `.iso`/`.chd` images on disk) and live kernel memory cheats (applied every 50 ms from `netdisk`'s worker thread via `MmMapIoSpace`).
 
 Point `CHEATS_DIR` in `.env` (or `--cheats <dir>` on `host/nlserve.py`) to a folder of cheat/patch files organized by 8-character hex Title ID (shown in the Game Info and Cheats modals):
 
