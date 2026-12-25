@@ -487,6 +487,10 @@ class Metadata:
         self.igdb_credentials = igdb_credentials
         self.offline = offline
         self._gamedb = None
+        self._gamedb_failed_in_scan = False
+        self._in_scan = False
+        self._network_error = False
+        self._last_lookup_incomplete = False
         self._igdb_token = None
         self._overrides = (None, {})
         self._overrides_written = None
@@ -505,11 +509,15 @@ class Metadata:
             with urllib.request.urlopen(request, timeout=20) as response:
                 body = response.read()
         except urllib.error.HTTPError as err:
-            if miss_marker is not None and err.code == 404:
-                miss_marker.parent.mkdir(parents=True, exist_ok=True)
-                miss_marker.write_bytes(b"")
+            if err.code == 404:
+                if miss_marker is not None:
+                    miss_marker.parent.mkdir(parents=True, exist_ok=True)
+                    miss_marker.write_bytes(b"")
+            else:
+                self._network_error = True
             return None
         except (OSError, ValueError):
+            self._network_error = True
             return None
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(body)
@@ -517,8 +525,22 @@ class Metadata:
 
     def gamedb(self):
         if self._gamedb is None:
+            if self._gamedb_failed_in_scan:
+                self._network_error = True
+                return {}
+            had_err = self._network_error
+            self._network_error = False
             body = self.fetch(GAMEDB_URL, self.cache / "gamedb-xbox.json")
-            self._gamedb = json.loads(body) if body else {}
+            failed = self._network_error
+            self._network_error = had_err or failed
+            if body:
+                self._gamedb = json.loads(body)
+            elif failed:
+                if self._in_scan:
+                    self._gamedb_failed_in_scan = True
+                return {}
+            else:
+                self._gamedb = {}
         return self._gamedb
 
     def xdb_path(self, serial):
@@ -600,6 +622,7 @@ class Metadata:
         try:
             results = self.igdb_query(query)
         except (OSError, ValueError, KeyError):
+            self._network_error = True
             return None
         if results:
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -619,6 +642,7 @@ class Metadata:
         try:
             results = self.igdb_query(query)
         except (OSError, ValueError, KeyError):
+            self._network_error = True
             return None
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(results))
@@ -747,6 +771,7 @@ class Metadata:
 
     def lookup(self, title_id, xbe_title, xbe_regions, filename=None):
         """Describe the game on this disc: identity and region come from its XBE, details from the databases."""
+        self._network_error = False
         serial = serial_for(title_id)
         folder = self.cache / serial
         override = self.override_for(serial, filename)
@@ -807,6 +832,7 @@ class Metadata:
                     cover = custom_path.read_bytes()
             info.sources.append("override")
 
+        self._last_lookup_incomplete = self._network_error
         return info, cover
 
 
@@ -932,49 +958,59 @@ def scan(folders, metadata, log=print, previous=None):
     has_overrides = hasattr(metadata, "override_for")
     store = metadata.cache / "images.idx" if getattr(metadata, "cache", None) else None
     index = load_index(store) if store else {}
-    for path in image_files(folders):
-        try:
-            st = path.stat()
-            key = (str(path), st.st_mtime_ns, st.st_ctime_ns, st.st_size)
-        except OSError:
-            key = None
-        cached_key, cached = cache.get(str(path), (None, None))
-        if key is None or cached_key != key:
-            cached = None
-        if cached is not None:
-            override = metadata.override_for(cached.serial, path.name) if has_overrides else {}
-            tag = json.dumps(override, sort_keys=True)
-            if getattr(cached, "_override_tag", "") == tag:
-                games.append(cached)
-                continue
-            disc, title_id, xbe_title, regions = cached.disc, cached.title_id, cached.xbe_title, cached.xbe_regions
-        else:
+    tracks_scan = hasattr(metadata, "_in_scan")
+    if tracks_scan:
+        metadata._in_scan = True
+        metadata._gamedb_failed_in_scan = False
+    try:
+        for path in image_files(folders):
             try:
-                probed = probe_indexed(path, list(key[1:]), index, store) if key and store else probe_image(path)
-            except Exception as error:
-                log({"event": "image-skipped", "file": path.name, "error": str(error) or type(error).__name__})
-                continue
-            if probed is None:
-                log({"event": "image-skipped", "file": path.name, "error": "no XDVDFS game partition"})
-                continue
-            disc, title_id, xbe_title, regions = probed
-            override = metadata.override_for(serial_for(title_id), path.name) if has_overrides else {}
-            tag = json.dumps(override, sort_keys=True)
-        info, cover = metadata.lookup(title_id, xbe_title, regions, filename=path.name)
-        if hasattr(metadata, "cover_cache_path"):
-            bgra_cache = metadata.cover_cache_path(title_id, path.name, override)
-        elif getattr(metadata, "cache", None):
-            bgra_cache = metadata.cache / "covers" / f"{title_id:08X}.bgra"
-        else:
-            bgra_cache = None
-        game = Game(path, disc, title_id, xbe_title, regions, info, cover_pixels(cover, bgra_cache))
-        game.cover_file = cover if cover and len(cover) <= COVER_WIDTH * COVER_HEIGHT * 4 else b""
-        game._override_tag = tag
-        if key is not None:
-            cache[str(path)] = key, game
-        games.append(game)
-        log({"event": "image-indexed", "file": path.name, "serial": game.serial, "title": info.title,
-             "sources": info.sources, "cover": bool(game.cover)})
+                st = path.stat()
+                key = (str(path), st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+            except OSError:
+                key = None
+            cached_key, cached = cache.get(str(path), (None, None))
+            if key is None or cached_key != key:
+                cached = None
+            if cached is not None:
+                override = metadata.override_for(cached.serial, path.name) if has_overrides else {}
+                tag = json.dumps(override, sort_keys=True)
+                if getattr(cached, "_override_tag", "") == tag and not getattr(cached, "_lookup_incomplete", False):
+                    games.append(cached)
+                    continue
+                disc, title_id, xbe_title, regions = cached.disc, cached.title_id, cached.xbe_title, cached.xbe_regions
+            else:
+                try:
+                    probed = probe_indexed(path, list(key[1:]), index, store) if key and store else probe_image(path)
+                except Exception as error:
+                    log({"event": "image-skipped", "file": path.name, "error": str(error) or type(error).__name__})
+                    continue
+                if probed is None:
+                    log({"event": "image-skipped", "file": path.name, "error": "no XDVDFS game partition"})
+                    continue
+                disc, title_id, xbe_title, regions = probed
+                override = metadata.override_for(serial_for(title_id), path.name) if has_overrides else {}
+                tag = json.dumps(override, sort_keys=True)
+            info, cover = metadata.lookup(title_id, xbe_title, regions, filename=path.name)
+            if hasattr(metadata, "cover_cache_path"):
+                bgra_cache = metadata.cover_cache_path(title_id, path.name, override)
+            elif getattr(metadata, "cache", None):
+                bgra_cache = metadata.cache / "covers" / f"{title_id:08X}.bgra"
+            else:
+                bgra_cache = None
+            game = Game(path, disc, title_id, xbe_title, regions, info, cover_pixels(cover, bgra_cache))
+            game.cover_file = cover if cover and len(cover) <= COVER_WIDTH * COVER_HEIGHT * 4 else b""
+            game._override_tag = tag
+            game._lookup_incomplete = bool(getattr(metadata, "_last_lookup_incomplete", False))
+            if key is not None:
+                cache[str(path)] = key, game
+            games.append(game)
+            log({"event": "image-indexed", "file": path.name, "serial": game.serial, "title": info.title,
+                 "sources": info.sources, "cover": bool(game.cover)})
+    finally:
+        if tracks_scan:
+            metadata._in_scan = False
+            metadata._gamedb_failed_in_scan = False
     entries = {str(game.path): game.disc.entry for game in games if getattr(game.disc, "entry", None)}
     if store and entries != index:
         try:

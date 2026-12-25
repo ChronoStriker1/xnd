@@ -210,6 +210,66 @@ class LibraryTest(unittest.TestCase):
             self.assertIs(second[1], first[1])
             self.assertIsNot(second[0], first[0])
 
+    def test_network_failure_is_retried_on_rescan_while_not_found_stays_cached(self):
+        import io
+        import urllib.error
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            games_dir = root / "games"
+            games_dir.mkdir()
+            (games_dir / "a.iso").write_bytes(fake_xiso(0x53450036, "OutRun2", 2))
+            (games_dir / "b.iso").write_bytes(fake_xiso(0x4D530004, "MissingGame", 1))
+            meta = library.Metadata(root / "cache", igdb_credentials=("cid", "sec"), offline=False)
+            previous = {}
+            calls = []
+            network_up = [False]
+
+            def fake_urlopen(req, timeout=20):
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                calls.append(url)
+                if not network_up[0]:
+                    raise urllib.error.URLError("network unreachable")
+                if url == library.GAMEDB_URL:
+                    return io.BytesIO(self.OUTRUN_GAMEDB.encode())
+                if "SE/054/info.json" in url:
+                    return io.BytesIO(self.OUTRUN_XDB.encode())
+                if "SE/054/cover_front_thumbnail.jpg" in url:
+                    raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b""))
+                if "MS/004/" in url:
+                    raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b""))
+                if url.startswith(library.IGDB_TOKEN_URL):
+                    return io.BytesIO(b'{"access_token": "tok"}')
+                if url == library.IGDB_GAMES_URL:
+                    body = req.data.decode("utf-8")
+                    if "OutRun 2" in body:
+                        return io.BytesIO(self.OUTRUN_IGDB.encode())
+                    return io.BytesIO(b"[]")
+                if "images.igdb.com" in url:
+                    return io.BytesIO(b"\xff\xd8\xffcover")
+                raise AssertionError(f"unexpected url {url}")
+
+            with mock.patch.object(library.urllib.request, "urlopen", side_effect=fake_urlopen):
+                first = library.scan([games_dir], meta, log=lambda *_: None, previous=previous)
+                self.assertEqual([g.info.sources for g in first], [[], []])
+                self.assertEqual(calls.count(library.GAMEDB_URL), 1)
+
+                network_up[0] = True
+                calls.clear()
+                second = library.scan([games_dir], meta, log=lambda *_: None, previous=previous)
+                self.assertEqual(second[0].info.title, "OutRun 2")
+                self.assertEqual(second[0].info.developer, "Sega AM2")
+                self.assertEqual(second[0].info.sources, ["xdb", "gamedb", "igdb"])
+                self.assertEqual(second[1].info.sources, [])
+                self.assertIs(second[0].disc, first[0].disc)
+                self.assertIs(second[1].disc, first[1].disc)
+
+                calls.clear()
+                third = library.scan([games_dir], meta, log=lambda *_: None, previous=previous)
+                self.assertEqual(calls, [])
+                self.assertIs(third[0], second[0])
+                self.assertIs(third[1], second[1])
+
 
 class CoverFileTests(unittest.TestCase):
     def test_cover_is_read_from_its_cache_file(self):
