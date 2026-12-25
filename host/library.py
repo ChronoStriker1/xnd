@@ -257,7 +257,8 @@ class Game:
 
 def parse_disc_number(name):
     """Extract (group_key, disc_num) if name indicates a multi-disc entry, else ('', 0)."""
-    stem = Path(name).stem if "." in name else name
+    p = Path(name)
+    stem = p.stem if p.suffix.lower() in IMAGE_SUFFIXES else name
     m = DISC_RE.search(stem)
     if not m:
         return "", 0

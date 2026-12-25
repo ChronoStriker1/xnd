@@ -163,6 +163,17 @@ class TestFolderDiscAndMultiDisc(unittest.TestCase):
             for g in games:
                 g.disc.close()
 
+    def test_parse_disc_number_keeps_dots_in_folder_names(self):
+        self.assertEqual(library.parse_disc_number("Dr. Muto (Disc 1)"), ("dr. muto", 1))
+        self.assertEqual(library.parse_disc_number("Dr. Muto (Disc 2)"), ("dr. muto", 2))
+        self.assertEqual(library.parse_disc_number("Dr. Muto (Disc 1).iso"), ("dr. muto", 1))
+        self.assertEqual(library.parse_disc_number("Dr. Muto (Disc 2).ZAR"), ("dr. muto", 2))
+        g1 = library.Game(Path("/games/Dr. Muto (Disc 1)"), None, 1, "Dr. Muto", 1, library.GameInfo())
+        g2 = library.Game(Path("/games/Dr. Muto (Disc 2)"), None, 1, "Dr. Muto", 1, library.GameInfo())
+        library.assign_disc_groups([g1, g2])
+        self.assertEqual([(g.disc_group, g.disc_num, g.disc_total) for g in (g1, g2)],
+                         [("dr. muto", 1, 2), ("dr. muto", 2, 2)])
+
 
 class TestDiscoveryTelemetryAndWebUI(unittest.TestCase):
     def test_udp_discover_and_telemetry(self):
