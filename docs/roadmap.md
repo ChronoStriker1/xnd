@@ -50,7 +50,7 @@ Broaden the console, kernel, and game matrix after these checks pass. Direct SMB
 
 ## Later features
 
-- Play a `.chd` image on the real console. `.chd` replaced `.zar` on 2026-12-25; the hardware results recorded before that used `.zar` and `.iso` images.
+- Recheck 007: Agent Under Fire from `.chd` on a display that shows its video mode. OutRun 2 was [played from `.chd` on the console](results/2026-12-25-chd-images.md); hardware results recorded before 2026-12-25 used `.zar` and `.iso` images.
 
 ## Decisions still open
 
