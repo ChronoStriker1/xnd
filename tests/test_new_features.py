@@ -251,6 +251,23 @@ class TestDiscoveryTelemetryAndWebUI(unittest.TestCase):
                     cdata = json.loads(r.read())
                 self.assertEqual(len(cdata["cheats"]), 2)
                 self.assertEqual(cdata["patch_files"], ["Wide.ips"])
+                by_name = {c["name"]: c for c in cdata["cheats"]}
+                self.assertEqual(by_name["Infinite Time"]["kind"], "MEM")
+                self.assertEqual(by_name["Infinite Time"]["mem_ops"], 1)
+                self.assertEqual(by_name["Wide"]["kind"], "XBE")
+                self.assertEqual(by_name["Wide"]["xbe_patches"], 1)
+                both = cheats.CheatEntry(
+                    name="Both",
+                    xbe_patches=[cheats.XbePatch("offset", offset=0, replace=b"\x90")],
+                    memory=[cheats.MemOp(3, 0x10000, 1)],
+                )
+                self.assertEqual(webui._serialize_cheat(both), {
+                    "name": "Both",
+                    "description": "",
+                    "kind": "XBE+MEM",
+                    "mem_ops": 1,
+                    "xbe_patches": 1,
+                })
 
                 # Catalog bit 31 GAME_FLAG_HAS_CHEATS must be set
                 cat_bytes = volumes[nlserve.CATALOG_VOLUME].read(0, volumes[nlserve.CATALOG_VOLUME].size)

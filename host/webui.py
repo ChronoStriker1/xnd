@@ -932,13 +932,13 @@ setInterval(pollStatus, 2000);
 
 def _serialize_cheat(entry):
     has_xbe = bool(getattr(entry, "xbe_patches", None))
-    has_mem = bool(getattr(entry, "memory_ops", None))
+    has_mem = bool(getattr(entry, "memory", None))
     kind = "XBE+MEM" if (has_xbe and has_mem) else ("XBE" if has_xbe else ("MEM" if has_mem else "EMPTY"))
     return {
         "name": entry.name,
         "description": entry.description,
         "kind": kind,
-        "mem_ops": len(getattr(entry, "memory_ops", ()) or ()),
+        "mem_ops": len(getattr(entry, "memory", ()) or ()),
         "xbe_patches": len(getattr(entry, "xbe_patches", ()) or ()),
     }
 
