@@ -89,6 +89,15 @@ class LibraryTest(unittest.TestCase):
         self.assertEqual(record[6].rstrip(b"\0"), b"Touge R")
         self.assertEqual(record[12].rstrip(b"\0"), b"touge.iso")
 
+    def test_catalog_clears_manufacturing_bit_when_no_cheats(self):
+        info = library.GameInfo(title="Debug Disc")
+        disc = types.SimpleNamespace(size=4096)
+        game = library.Game(Path("/x/debug.iso"), disc, 0x41540001, "Debug", 0x80000007, info, b"", volume=1)
+        no_cheats = library.RECORD.unpack_from(library.catalog([game]), 16)
+        self.assertEqual(no_cheats[3], 7)
+        with_cheats = library.RECORD.unpack_from(library.catalog([game], {0x41540001: ["cheat"]}), 16)
+        self.assertEqual(with_cheats[3], 0x80000007)
+
     def test_volume_numbers_survive_added_games_and_restarts(self):
         game = lambda name: library.Game(Path("/games") / name, None, 0, name, 0, library.GameInfo())
         numbers = lambda games: {g.path.name: g.volume for g in games}

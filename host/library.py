@@ -1062,7 +1062,7 @@ def catalog(games, cheats_by_title=None):
     parts = [CATALOG_HEADER.pack(CATALOG_MAGIC, len(games), RECORD.size, COVER_WIDTH, COVER_HEIGHT)]
     for game in games:
         info = game.info
-        flags = game.xbe_regions
+        flags = game.xbe_regions & ~GAME_FLAG_HAS_CHEATS
         if cheats_by_title and cheats_by_title.get(game.title_id):
             flags |= GAME_FLAG_HAS_CHEATS
         parts.append(RECORD.pack(
