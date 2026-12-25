@@ -490,7 +490,10 @@ async function loadGames(){
   IGDB_OK = !!data.igdb_configured;
   document.getElementById('countPill').textContent = `${GAMES.length} games`;
   const sp = document.getElementById('statePill');
-  if(data.playing){
+  if(data.overrides_error){
+    sp.textContent = data.overrides_error;
+    sp.className = 'pill warn';
+  } else if(data.playing){
     sp.textContent = 'Game active (reloads queued)';
     sp.className = 'pill warn';
   } else {
@@ -1035,6 +1038,7 @@ def make_handler(get_games, metadata, reload_library, activity, log=None, teleme
                     "games": games,
                     "playing": bool(activity and activity.get("playing")),
                     "igdb_configured": bool(metadata and metadata.igdb_credentials and not metadata.offline),
+                    "overrides_error": metadata.overrides_error() if hasattr(metadata, "overrides_error") else "",
                 })
                 return
             if path.startswith("/api/cheats/"):
@@ -1200,6 +1204,10 @@ def make_handler(get_games, metadata, reload_library, activity, log=None, teleme
                 if isinstance(body.get("cover_file"), str) and body["cover_file"].strip():
                     entry["cover_file"] = body["cover_file"].strip()
                 if isinstance(body.get("cover_base64"), str) and body["cover_base64"].strip():
+                    ov_err = metadata.overrides_error() if hasattr(metadata, "overrides_error") else ""
+                    if ov_err:
+                        self._json(HTTPStatus.BAD_REQUEST, {"error": ov_err})
+                        return
                     try:
                         raw = base64.b64decode(body["cover_base64"], validate=True)
                         entry["cover_file"] = metadata.save_custom_cover(key, raw)

@@ -647,6 +647,13 @@ class Metadata:
         except ValueError:
             return {}
 
+    def overrides_error(self):
+        try:
+            self._read_overrides()
+            return ""
+        except ValueError as error:
+            return str(error)
+
     def _write_overrides(self, data):
         path = self.overrides_path
         path.parent.mkdir(parents=True, exist_ok=True)
