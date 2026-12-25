@@ -152,8 +152,9 @@ class ImageIndexTest(unittest.TestCase):
         self.assertEqual(self.read(0)[0], OK)
 
     def test_another_image_is_never_served_and_the_index_is_dropped(self):
-        for image in ((0x41410009, "Alpha"), (0x41410001, "Other"), (0x41410001, "Alpha", bytes(5000))):
-            with self.subTest(image=image[:2]):
+        for image in ((0x41410009, "Alpha"), (0x41410001, "Other"), (0x41410001, "Alpha", bytes(5000)),
+                      (0x41410001, "Alpha", b"PAYLOAD")):
+            with self.subTest(image=image):
                 write_zar(self.alpha, 0x41410001, "Alpha")
                 self.start()
                 self.start()
@@ -204,6 +205,17 @@ class ImageIndexTest(unittest.TestCase):
         offset = self.volumes[0].size - 2048
         self.assertEqual(self.read(0, offset=offset)[0], IO_ERROR)
         self.assertEqual(self.read(0, offset=offset)[0], OK)
+
+    def test_reopening_after_an_error_refuses_a_replaced_image(self):
+        self.start()
+        offset = self.volumes[0].size - 2048
+        self.assertEqual(self.read(0, offset=offset)[1][:7], b"payload")
+        self.replace(self.alpha, 0x41410001, "Alpha", b"PAYLOAD")
+        self.assertEqual(self.read(0, offset=offset)[1][:7], b"payload")
+        self.volumes[0].disc = None
+        self.assertEqual(self.read(0, offset=offset), (IO_ERROR, b""))
+        self.assertTrue(self.refresh(self.volumes))
+        self.assertEqual(self.read(0, offset=offset)[1][:7], b"PAYLOAD")
 
     def test_concurrent_first_reads_open_once(self):
         self.start()
