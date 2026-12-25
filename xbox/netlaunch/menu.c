@@ -200,6 +200,7 @@ typedef struct {
     uint8_t *cheat_buf;
     uint32_t cheat_vol;
     bool cheat_loaded;
+    bool cheat_failed;
     cheat_record_t *cheat_records;
     uint32_t cheat_record_count;
     netdisk_cheat_op_t *cheat_ops;
@@ -936,6 +937,7 @@ static void free_game_cheats(menu_t *m)
     m->cheat_op_count = 0;
     m->cheat_vol = 0;
     m->cheat_loaded = false;
+    m->cheat_failed = false;
     m->cheat_sel = 0;
     m->cheat_top = 0;
 }
@@ -950,24 +952,24 @@ static bool load_game_cheats(menu_t *m, uint32_t game_vol)
     int32_t st = m->module->info(NETDISK_CHEATS_VOLUME | game_vol, &sz);
     if (!NT_SUCCESS(st) || sz < sizeof(cheat_header_t) || sz > 256u * 1024u) {
         snprintf(m->status, sizeof m->status, "Unable to fetch cheats (%08lx)", (unsigned long)st);
-        m->cheat_loaded = true;
-        m->cheat_vol = game_vol;
+        m->cheat_failed = true;
         return false;
     }
     uint8_t *buf = malloc((size_t)sz);
     if (!buf) {
         snprintf(m->status, sizeof m->status, "Out of memory loading cheats");
+        m->cheat_failed = true;
         return false;
     }
     st = m->module->fetch(NETDISK_CHEATS_VOLUME | game_vol, 0, buf, (uint32_t)sz);
     cheat_header_t *h = (cheat_header_t *)buf;
-    uint64_t expected = sizeof *h + (uint64_t)h->count * sizeof(cheat_record_t) +
-                        (uint64_t)h->op_count * sizeof(netdisk_cheat_op_t);
+    uint64_t expected = NT_SUCCESS(st) ? sizeof *h + (uint64_t)h->count * sizeof(cheat_record_t) +
+                                             (uint64_t)h->op_count * sizeof(netdisk_cheat_op_t)
+                                       : 0;
     if (!NT_SUCCESS(st) || h->magic != CHEATS_MAGIC || h->record_size != sizeof(cheat_record_t) || expected != sz) {
         free(buf);
         snprintf(m->status, sizeof m->status, "Invalid cheats catalog (%08lx)", (unsigned long)st);
-        m->cheat_loaded = true;
-        m->cheat_vol = game_vol;
+        m->cheat_failed = true;
         return false;
     }
     m->cheat_buf = buf;
@@ -1859,6 +1861,11 @@ static void render_cheats_overlay(menu_t *m)
         draw_text_centered(m, m->font, "No game selected.", x + 16, y + 150, w - 32, DIM);
         return;
     }
+    if (m->cheat_failed) {
+        draw_text_centered(m, m->font, m->status[0] ? m->status : "Unable to fetch cheats from server.",
+                           x + 16, y + 150, w - 32, WHITE);
+        return;
+    }
     if (!m->cheat_loaded || m->cheat_vol != g->volume) {
         draw_text_centered(m, m->font, "Loading cheats from server...", x + 16, y + 150, w - 32, ACCENT);
         return;
@@ -2263,6 +2270,7 @@ static void open_cheats_overlay(menu_t *m, SDL_Window *window)
     m->cheat_top = 0;
     m->status[0] = 0;
     if (!m->cheat_loaded || m->cheat_vol != g->volume) {
+        m->cheat_failed = false;
         render(m);
         SDL_UpdateWindowSurface(window);
         load_game_cheats(m, g->volume);
