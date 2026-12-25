@@ -2,7 +2,7 @@
 
 import argparse
 from collections import deque
-from functools import lru_cache
+from functools import cached_property, lru_cache
 import json
 import os
 from pathlib import Path
@@ -203,7 +203,10 @@ class BytesImage:
     def __init__(self, data):
         self.data = data
         self.size = len(data)
-        self.crc32 = zlib.crc32(data)
+
+    @cached_property
+    def crc32(self):
+        return zlib.crc32(self.data[:])
 
     def read(self, offset, length):
         return self.data[offset:offset + length]
@@ -230,7 +233,10 @@ def handle_request(image, op, length, offset, payload):
     if op == OP_INFO:
         if length or offset:
             return BAD_REQUEST, b"", None
-        return OK, INFO_PAYLOAD.pack(image.size, image.kind, image.crc32), None
+        try:
+            return OK, INFO_PAYLOAD.pack(image.size, image.kind, image.crc32), None
+        except OSError as error:
+            return IO_ERROR, b"", repr(error)
     if op == OP_READ:
         if not 0 < length <= MAX_READ:
             return BAD_REQUEST, b"", None
@@ -324,7 +330,12 @@ def udp_replies(volumes, data, patch_handler=None, log=None):
     if image is None:
         return [UDP_HEADER.pack(UDP_MAGIC, request_id, BAD_REQUEST, 0, length)]
     if op == OP_INFO:
-        body = INFO_PAYLOAD.pack(image.size, image.kind, image.crc32)
+        try:
+            body = INFO_PAYLOAD.pack(image.size, image.kind, image.crc32)
+        except OSError as error:
+            if log:
+                log({"event": "read-failed", "volume": volume, "error": repr(error)})
+            return [UDP_HEADER.pack(UDP_MAGIC, request_id, IO_ERROR, 0, length)]
         return [UDP_HEADER.pack(UDP_MAGIC, request_id, OK, 0, len(body)) + body]
     if op != OP_READ or not 0 < length <= UDP_MAX_READ:
         return [UDP_HEADER.pack(UDP_MAGIC, request_id, BAD_REQUEST, 0, length)]
@@ -507,6 +518,7 @@ def make_library_controllers(folders, metadata, log, cheat_folders=(), min_refre
         "base_discs": {},
         "game_cheats": {},
         "patch_cache": {},
+        "launched": None,
         "game_cache": {},
         "last_check": 0.0,
     }
@@ -555,6 +567,9 @@ def make_library_controllers(folders, metadata, log, cheat_folders=(), min_refre
         base = state["base_discs"].get(volume)
         if base is None:
             return None
+        if state["launched"] is not base and isinstance(state["launched"], library.IndexedArchive):
+            state["launched"].close()
+        state["launched"] = base
         if mask == 0:
             volumes[volume] = base
             log({"event": "patch-applied", "volume": volume, "mask": "00000000"})
@@ -564,7 +579,7 @@ def make_library_controllers(folders, metadata, log, cheat_folders=(), min_refre
         if disc is None:
             entries = state["game_cheats"].get(volume, [])
             disc = cheats.build_patched_disc(base, entries, mask)
-            state["patch_cache"][key] = disc
+            state["patch_cache"] = {key: disc}
         volumes[volume] = disc
         log({"event": "patch-applied", "volume": volume, "mask": f"{mask:08x}",
              "patched": disc is not base})

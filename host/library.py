@@ -432,6 +432,9 @@ class IndexedArchive:
             self.disc = None
             raise
 
+    def close(self):
+        self.disc = None
+
 
 @functools.cache
 def index_layout():
@@ -822,13 +825,27 @@ def igdb_release_date(game, region):
     return ""
 
 
+class CoverFile:
+    def __init__(self, path):
+        self.path = path
+
+    def __len__(self):
+        return COVER_WIDTH * COVER_HEIGHT * 4
+
+    def __getitem__(self, part):
+        start, stop, _ = part.indices(len(self))
+        with open(self.path, "rb", buffering=0) as handle:
+            data = os.pread(handle.fileno(), stop - start, start)
+        if len(data) != stop - start:
+            raise OSError(f"{self.path}: short read")
+        return data
+
+
 def cover_pixels(image_bytes, cache_path=None):
     """Scale and pad a cover image to COVER_WIDTH x COVER_HEIGHT BGRA, or b'' without ffmpeg."""
     expected = COVER_WIDTH * COVER_HEIGHT * 4
-    if cache_path is not None and cache_path.is_file():
-        cached = cache_path.read_bytes()
-        if len(cached) == expected:
-            return cached
+    if cache_path is not None and cache_path.is_file() and cache_path.stat().st_size == expected:
+        return CoverFile(cache_path)
     if not image_bytes or not shutil.which("ffmpeg"):
         return b""
     scale = (f"scale={COVER_WIDTH}:{COVER_HEIGHT}:force_original_aspect_ratio=decrease,"
@@ -840,6 +857,7 @@ def cover_pixels(image_bytes, cache_path=None):
         if cache_path is not None:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             cache_path.write_bytes(result.stdout)
+            return CoverFile(cache_path)
         return result.stdout
     return b""
 
@@ -901,7 +919,9 @@ def scan(folders, metadata, log=print, previous=None):
             key = (str(path), st.st_mtime_ns, st.st_ctime_ns, st.st_size)
         except OSError:
             key = None
-        cached = cache.get(key) if key is not None else None
+        cached_key, cached = cache.get(str(path), (None, None))
+        if key is None or cached_key != key:
+            cached = None
         if cached is not None:
             override = metadata.override_for(cached.serial, path.name) if has_overrides else {}
             tag = json.dumps(override, sort_keys=True)
@@ -931,7 +951,7 @@ def scan(folders, metadata, log=print, previous=None):
         game = Game(path, disc, title_id, xbe_title, regions, info, cover_pixels(cover, bgra_cache))
         game._override_tag = tag
         if key is not None:
-            cache[key] = game
+            cache[str(path)] = key, game
         games.append(game)
         log({"event": "image-indexed", "file": path.name, "serial": game.serial, "title": info.title,
              "sources": info.sources, "cover": bool(game.cover)})

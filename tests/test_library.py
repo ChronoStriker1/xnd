@@ -7,11 +7,14 @@ import threading
 import time
 import types
 import unittest
+import zlib
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
 import library  # noqa: E402
+import nlserve  # noqa: E402
+import webui  # noqa: E402
 
 
 def fake_xiso(title_id, name, regions, partition_offset=0):
@@ -206,6 +209,40 @@ class LibraryTest(unittest.TestCase):
             self.assertEqual([g.info.title for g in second], ["Halo: Combat Evolved", "OutRun2"])
             self.assertIs(second[1], first[1])
             self.assertIsNot(second[0], first[0])
+
+
+class CoverFileTests(unittest.TestCase):
+    def test_cover_is_read_from_its_cache_file(self):
+        pixels = bytes(range(256)) * 816
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "41410001.bgra"
+            path.write_bytes(pixels)
+            cover = library.cover_pixels(b"ignored", path)
+            volume = nlserve.BytesImage(cover)
+            self.assertEqual((len(cover), volume.size), (208896, 208896))
+            self.assertEqual(volume.read(208896 - 3, 3), b"\xfd\xfe\xff")
+            self.assertEqual(volume.read(1000, 32768), pixels[1000:33768])
+            self.assertEqual(webui.bgra_to_bmp(cover)[54:], pixels)
+            self.assertEqual(volume.crc32, zlib.crc32(pixels))
+
+    def test_lost_or_shortened_cover_file_gives_an_error(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "41410001.bgra"
+            path.write_bytes(bytes(208896))
+            volumes = {5: nlserve.BytesImage(library.cover_pixels(None, path))}
+
+            def status(op, length):
+                request = nlserve.UDP_REQUEST.pack(b"NLU2", op, 1, length, 1024 * bool(length), 5)
+                replies = nlserve.udp_replies(volumes, request)
+                return [struct.unpack_from("<i", reply, 8)[0] for reply in replies]
+
+            self.assertEqual(status(2, 1024), [0])
+            path.write_bytes(bytes(1500))
+            self.assertEqual((status(1, 0), status(2, 1024)), ([3], [3]))
+            self.assertEqual(nlserve.handle_request(volumes[5], 1, 0, 0, b"")[0], 3)
+            path.unlink()
+            self.assertEqual((status(1, 0), status(2, 1024)), ([3], [3]))
+            self.assertEqual(webui.bgra_to_bmp(volumes[5].data), b"")
 
 
 class OverridesFileTests(unittest.TestCase):

@@ -25,6 +25,10 @@ def bgra_to_bmp(bgra, width=library.COVER_WIDTH, height=library.COVER_HEIGHT):
     """Wrap raw top-down BGRA pixels in a 32-bit Windows BMP header (zero external deps)."""
     if len(bgra) != width * height * 4:
         return b""
+    try:
+        bgra = bgra[:]
+    except OSError:
+        return b""
     file_size = 54 + len(bgra)
     # Negative height indicates top-down scanline order.
     header = struct.pack(
