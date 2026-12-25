@@ -465,6 +465,7 @@ class Metadata:
         self.offline = offline
         self._gamedb = None
         self._gamedb_failed_in_scan = False
+        self._igdb_error_logged_in_scan = False
         self._in_scan = False
         self._network_error = False
         self._last_lookup_incomplete = False
@@ -619,8 +620,12 @@ class Metadata:
         query = f'search "{escaped}"; where platforms = ({IGDB_XBOX_PLATFORM}); limit 1; {IGDB_FIELDS}'
         try:
             results = self.igdb_query(query)
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError) as err:
             self._network_error = True
+            if not self._in_scan or not self._igdb_error_logged_in_scan:
+                _logger.warning("IGDB lookup failed for %r (%s): %s", name, serial, err)
+                if self._in_scan:
+                    self._igdb_error_logged_in_scan = True
             return None
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(results))
@@ -936,6 +941,7 @@ def scan(folders, metadata, log=print, previous=None):
     if metadata:
         metadata._in_scan = True
         metadata._gamedb_failed_in_scan = False
+        metadata._igdb_error_logged_in_scan = False
     try:
         for path in image_files(folders):
             try:
@@ -988,6 +994,7 @@ def scan(folders, metadata, log=print, previous=None):
         if metadata:
             metadata._in_scan = False
             metadata._gamedb_failed_in_scan = False
+            metadata._igdb_error_logged_in_scan = False
     entries = {str(game.path): game.disc.entry for game in games if getattr(game.disc, "entry", None)}
     if store and entries != index:
         try:

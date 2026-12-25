@@ -329,6 +329,24 @@ class LibraryTest(unittest.TestCase):
             self.assertIsNone(result)
             self.assertTrue(any("1234" in msg and "igdb down" in msg for msg in logs.output))
 
+    def test_igdb_logs_error_once_per_scan(self):
+        import urllib.error
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            games_dir = root / "games"
+            games_dir.mkdir()
+            (games_dir / "a.iso").write_bytes(fake_xiso(0x53450036, "OutRun2", 2))
+            (games_dir / "b.iso").write_bytes(fake_xiso(0x4D530004, "Halo", 1))
+            meta = library.Metadata(root / "cache", igdb_credentials=("cid", "bad"), offline=False)
+            with mock.patch.object(meta, "fetch", return_value=None), mock.patch.object(
+                meta, "igdb_query", side_effect=urllib.error.URLError("401 unauthorized")
+            ), self.assertLogs("library", level="WARNING") as logs:
+                library.scan([games_dir], meta, log=lambda *_: None)
+            igdb_logs = [m for m in logs.output if "IGDB lookup failed" in m]
+            self.assertEqual(len(igdb_logs), 1)
+            self.assertIn("401 unauthorized", igdb_logs[0])
+
 
 class CoverFileTests(unittest.TestCase):
     def test_cover_is_read_from_its_cache_file(self):
