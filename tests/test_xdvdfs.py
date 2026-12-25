@@ -189,6 +189,39 @@ class ConvertTest(unittest.TestCase):
                     os.symlink("/dev/full", Path(folder) / "game.zar.part")
                     self.assert_convert_fails(Path(folder), {"game.iso": disc_image([("a.bin", b"a" * size)])})
 
+    def test_failed_flush_leaves_no_archive(self):
+        with (tempfile.TemporaryDirectory() as folder,
+              mock.patch.object(zar_convert.os, "fsync", side_effect=OSError("flush failed"))):
+            self.assert_convert_fails(Path(folder), {"game.iso": disc_image([("a.bin", b"abc")]),
+                                                     "game.zar": b"older archive"})
+
+    def test_second_conversion_of_the_same_game_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            image, archive = Path(folder) / "game.iso", Path(folder) / "game.zar"
+            image.write_bytes(disc_image([("a.bin", b"a" * 300000)]))
+            with zar_convert.partial_file(archive) as partial:
+                zar_convert.write_archive(image, partial)
+                with self.assertRaisesRegex(OSError, "game.zar is already being converted"):
+                    zar_convert.convert(image, archive, log=lambda *_: None)
+                self.assertEqual(zar_convert.verify(image, partial), 1)
+            self.assertEqual(zar_convert.verify(image, archive), 1)
+            self.assertEqual({p.name for p in Path(folder).iterdir()}, {"game.iso", "game.zar"})
+
+    def test_conversion_that_finishes_before_the_lock_is_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as folder:
+            image, archive = Path(folder) / "game.iso", Path(folder) / "game.zar"
+            image.write_bytes(disc_image([("a.bin", b"a" * 300000)]))
+            partial = Path(folder) / "game.zar.part"
+
+            def finish_first(*_):
+                partial.write_bytes(b"finished archive")
+                partial.rename(archive)
+
+            with mock.patch.object(zar_convert.fcntl, "flock", finish_first):
+                with self.assertRaisesRegex(OSError, "game.zar is already being converted"):
+                    zar_convert.convert(image, archive, log=lambda *_: None)
+            self.assertEqual(archive.read_bytes(), b"finished archive")
+
     def test_convert_and_verify_xiso(self):
         with tempfile.TemporaryDirectory() as folder:
             image = Path(folder) / "game.iso"

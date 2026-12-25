@@ -5,6 +5,7 @@ usage: zar_convert.py convert IMAGE [OUTPUT.zar]
 """
 
 import contextlib
+import fcntl
 import os
 from pathlib import Path
 import sys
@@ -37,12 +38,21 @@ def image_entries(path):
 @contextlib.contextmanager
 def partial_file(output):
     partial = output.with_name(output.name + ".part")
-    try:
-        yield partial
-        partial.rename(output)
-    except BaseException:
-        partial.unlink(missing_ok=True)
-        raise
+    with open(partial, "ab") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = os.path.samestat(os.fstat(lock.fileno()), os.stat(partial))
+        except (BlockingIOError, FileNotFoundError):
+            locked = False
+        if not locked:
+            raise OSError(f"{output.name} is already being converted")
+        try:
+            yield partial
+            os.fsync(lock.fileno())
+            partial.rename(output)
+        except BaseException:
+            partial.unlink(missing_ok=True)
+            raise
 
 
 def write_archive(image, partial):
