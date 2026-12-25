@@ -317,6 +317,18 @@ class LibraryTest(unittest.TestCase):
             self.assertIsNone(result)
             self.assertTrue(any(url in msg and "dns down" in msg for msg in logs.output))
 
+    def test_igdb_by_id_logs_error_on_failure(self):
+        import urllib.error
+
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = library.Metadata(Path(tmp) / "cache", igdb_credentials=("cid", "sec"), offline=False)
+            with mock.patch.object(
+                meta, "igdb_query", side_effect=urllib.error.URLError("igdb down")
+            ), self.assertLogs("library", level="WARNING") as logs:
+                result = meta.igdb_by_id(1234)
+            self.assertIsNone(result)
+            self.assertTrue(any("1234" in msg and "igdb down" in msg for msg in logs.output))
+
 
 class CoverFileTests(unittest.TestCase):
     def test_cover_is_read_from_its_cache_file(self):

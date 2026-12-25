@@ -598,8 +598,9 @@ class Metadata:
         query = f"where id = {igdb_id}; limit 1; {IGDB_FIELDS}"
         try:
             results = self.igdb_query(query)
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError) as err:
             self._network_error = True
+            _logger.warning("IGDB lookup failed for id %s: %s", igdb_id, err)
             return None
         if results:
             target.parent.mkdir(parents=True, exist_ok=True)
