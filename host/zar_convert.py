@@ -4,7 +4,8 @@ usage: zar_convert.py convert IMAGE [OUTPUT.zar]
        zar_convert.py verify IMAGE ARCHIVE.zar
 """
 
-import hashlib
+import contextlib
+import fcntl
 import os
 from pathlib import Path
 import sys
@@ -34,35 +35,56 @@ def image_entries(path):
     return handle, offset, list(xdvdfs.walk(read, offset))
 
 
-def convert(image, output, log=print):
-    handle, offset, entries = image_entries(image)
+@contextlib.contextmanager
+def partial_file(output):
     partial = output.with_name(output.name + ".part")
-    writer = zarchive.ZArchiveWriter(partial)
-    for path, _, _, is_directory in entries:
-        if is_directory:
-            writer.add_directory(path)
-    files = sorted((e for e in entries if not e[3]), key=lambda e: (e[1], e[0]))
-    for path, sector, size, _ in files:
-        start = offset + sector * xdvdfs.SECTOR
-        writer.add_file(path, (os.pread(handle.fileno(), min(CHUNK, size - at), start + at)
-                               for at in range(0, size, CHUNK)))
-    writer.close()
-    handle.close()
-    partial.rename(output)
-    log(f"{output.name}: {len(files)} files, {os.path.getsize(image)} -> {os.path.getsize(output)} bytes")
+    with open(partial, "ab") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = os.path.samestat(os.fstat(lock.fileno()), os.stat(partial))
+        except (BlockingIOError, FileNotFoundError):
+            locked = False
+        if not locked:
+            raise OSError(f"{output.name} is already being converted")
+        try:
+            yield partial
+            os.fsync(lock.fileno())
+            partial.rename(output)
+        except BaseException:
+            partial.unlink(missing_ok=True)
+            raise
+
+
+def write_archive(image, partial):
+    handle, offset, entries = image_entries(image)
+    with handle:
+        read = image_reader(handle, offset)
+        writer = zarchive.ZArchiveWriter(partial)
+        try:
+            for path, _, _, is_directory in entries:
+                if is_directory:
+                    writer.add_directory(path)
+            files = sorted((e for e in entries if not e[3]), key=lambda e: (e[1], e[0]))
+            for path, sector, size, _ in files:
+                start = sector * xdvdfs.SECTOR
+                writer.add_file(path, (read(start + at, min(CHUNK, size - at)) for at in range(0, size, CHUNK)))
+            writer.close()
+        except BaseException:
+            writer.abort()
+            raise
+    return len(files)
+
+
+def convert(image, output, log=print):
+    with partial_file(output) as partial:
+        count = write_archive(image, partial)
+    log(f"{output.name}: {count} files, {os.path.getsize(image)} -> {os.path.getsize(output)} bytes")
 
 
 def virtual_disc(reader):
     dirs = [p for p, n in reader.walk() if not n.is_file]
     files = sorted(((p, n.size, n.offset) for p, n in reader.walk() if n.is_file), key=lambda f: f[2])
     return xdvdfs.VirtualDisc(files, reader.read, directories=dirs)
-
-
-def digest(read, start, size):
-    h = hashlib.sha256()
-    for at in range(0, size, CHUNK):
-        h.update(read(start + at, min(CHUNK, size - at)))
-    return h.hexdigest()
 
 
 def verify(image, archive):
@@ -76,8 +98,10 @@ def verify(image, archive):
     read_image = image_reader(handle, offset)
     for path, (sector, size) in original.items():
         new_sector, new_size = rebuilt[path]
-        if size != new_size or digest(read_image, sector * xdvdfs.SECTOR, size) != digest(
-                disc.read, new_sector * xdvdfs.SECTOR, size):
+        start, new_start = sector * xdvdfs.SECTOR, new_sector * xdvdfs.SECTOR
+        if size != new_size or any(
+                read_image(start + at, min(CHUNK, size - at)) != disc.read(new_start + at, min(CHUNK, size - at))
+                for at in range(0, size, CHUNK)):
             raise ValueError(f"{path} differs")
     handle.close()
     return len(original)

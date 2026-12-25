@@ -3,15 +3,18 @@ import json
 import struct
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
 import library  # noqa: E402
 import nlserve  # noqa: E402
 import webui  # noqa: E402
+import zarchive  # noqa: E402
 from test_library import fake_xiso  # noqa: E402
 
 
@@ -141,6 +144,29 @@ class WebUITest(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, 400)
                 self.assertIn("left unchanged", json.loads(ctx.exception.read())["error"])
                 self.assertEqual((self.meta.overrides_path).read_bytes(), damaged)
+
+    def convert_with_damaged_blocks(self, volume):
+        compress = zarchive.zstd.compress
+        with mock.patch.object(zarchive.zstd, "compress",
+                               lambda block, level: compress(bytes([block[0] ^ 1]) + block[1:], level)):
+            self.assertEqual(self.req("POST", "/api/convert", {"volume": volume})[0], 202)
+            for _ in range(200):
+                state = json.loads(self.req("GET", "/api/convert/status")[2])
+                if not state["running"]:
+                    break
+                time.sleep(0.05)
+        self.assertEqual((state["running"], state["stage"], state["verified"], state["error"]),
+                         (False, "failed", False, "DEFAULT.XBE differs"))
+
+    def test_failed_verification_keeps_the_library_unchanged(self):
+        self.convert_with_damaged_blocks(0)
+        self.assertEqual(sorted(p.name for p in self.games_dir.iterdir()), ["DOA1.iso", "DOA2.iso"])
+        self.assertEqual([p.name for p in library.image_files([self.games_dir])], ["DOA1.iso", "DOA2.iso"])
+
+        (self.games_dir / "DOA2.zar").write_bytes(b"older archive")
+        self.convert_with_damaged_blocks(1)
+        self.assertEqual(sorted(p.name for p in self.games_dir.iterdir()), ["DOA1.iso", "DOA2.iso", "DOA2.zar"])
+        self.assertEqual((self.games_dir / "DOA2.zar").read_bytes(), b"older archive")
 
     def test_bad_inputs_rejected(self):
         with self.assertRaises(urllib.error.HTTPError) as ctx:

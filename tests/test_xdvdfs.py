@@ -1,14 +1,21 @@
+import hashlib
+import itertools
+import os
+import random
 import struct
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import xdvdfs  # noqa: E402
 import zar_convert  # noqa: E402
 from test_library import fake_xiso  # noqa: E402
+from zar_fixture import content  # noqa: E402
 
 
 def lookup(read, path):
@@ -114,7 +121,107 @@ class VirtualDiscTest(unittest.TestCase):
         self.assertEqual(lookup(disc.read, "b/x"), (36, 1))
 
 
+def disc_image(files):
+    data = b"".join(body for _, body in files)
+    layout, at = [], 0
+    for path, body in files:
+        layout.append((path, len(body), at))
+        at += len(body)
+    disc = xdvdfs.VirtualDisc(layout, lambda start, n: data[start:start + n])
+    return disc.read(0, disc.size)
+
+
 class ConvertTest(unittest.TestCase):
+    def assert_convert_fails(self, folder, before):
+        for name, data in before.items():
+            (folder / name).write_bytes(data)
+        with self.assertRaises(OSError):
+            zar_convert.convert(folder / "game.iso", folder / "game.zar", log=lambda *_: None)
+        self.assertEqual({p.name for p in folder.iterdir()}, before.keys())
+        self.assertEqual({name: (folder / name).read_bytes() for name in before}, before)
+
+    def test_truncated_image_leaves_no_archive(self):
+        data = disc_image([("default.xbe", b"XBEH" * 1000), ("data/a.bin", b"a" * 300000), ("data/z.bin", b"z" * 700000)])
+        with tempfile.TemporaryDirectory() as folder:
+            self.assert_convert_fails(Path(folder), {"game.iso": data[:-400000]})
+            self.assert_convert_fails(Path(folder), {"game.iso": data[:-400000], "game.zar": b"older archive"})
+
+    def test_compression_failure_leaves_no_archive_and_no_threads(self):
+        calls = itertools.count(1)
+
+        def compress(block, level):
+            if next(calls) == 20:
+                raise OSError("compression failed")
+            return b""
+
+        before, after = threading.enumerate(), None
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(zar_convert.zarchive.zstd, "compress", compress):
+            image = Path(folder) / "game.iso"
+            image.write_bytes(disc_image([("a.bin", b"a" * 5000000)]))
+            try:
+                zar_convert.convert(image, Path(folder) / "game.zar", log=lambda *_: None)
+            except OSError as error:
+                after, message = threading.enumerate(), str(error)
+            self.assertEqual([p.name for p in Path(folder).iterdir()], ["game.iso"])
+        self.assertEqual(after, before)
+        self.assertEqual(message, "compression failed")
+
+    def test_archive_matches_known_good_hash(self):
+        data = disc_image([
+            ("default.xbe", random.Random(1).randbytes(70000)),
+            ("data/repeat.bin", random.Random(3).randbytes(1000) * 700),
+            ("data/zeros.bin", bytes(300001)),
+            ("data/noise.bin", random.Random(2).randbytes(700000)),
+            ("empty.dat", b""),
+        ])
+        with tempfile.TemporaryDirectory() as folder:
+            image, archive = Path(folder) / "game.iso", Path(folder) / "game.zar"
+            image.write_bytes(data)
+            zar_convert.convert(image, archive, log=lambda *_: None)
+            self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(),
+                             "4045943a365a2441413a1a014e6a8751976f0c65b1d860ad0483546a0d42fb68")
+
+    @unittest.skipUnless(os.path.exists("/dev/full"), "needs /dev/full")
+    def test_full_disk_leaves_no_archive(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for size in (3, 2000000):
+                with self.subTest(size=size):
+                    os.symlink("/dev/full", Path(folder) / "game.zar.part")
+                    self.assert_convert_fails(Path(folder), {"game.iso": disc_image([("a.bin", b"a" * size)])})
+
+    def test_failed_flush_leaves_no_archive(self):
+        with (tempfile.TemporaryDirectory() as folder,
+              mock.patch.object(zar_convert.os, "fsync", side_effect=OSError("flush failed"))):
+            self.assert_convert_fails(Path(folder), {"game.iso": disc_image([("a.bin", b"abc")]),
+                                                     "game.zar": b"older archive"})
+
+    def test_second_conversion_of_the_same_game_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            image, archive = Path(folder) / "game.iso", Path(folder) / "game.zar"
+            image.write_bytes(disc_image([("a.bin", b"a" * 300000)]))
+            with zar_convert.partial_file(archive) as partial:
+                zar_convert.write_archive(image, partial)
+                with self.assertRaisesRegex(OSError, "game.zar is already being converted"):
+                    zar_convert.convert(image, archive, log=lambda *_: None)
+                self.assertEqual(zar_convert.verify(image, partial), 1)
+            self.assertEqual(zar_convert.verify(image, archive), 1)
+            self.assertEqual({p.name for p in Path(folder).iterdir()}, {"game.iso", "game.zar"})
+
+    def test_conversion_that_finishes_before_the_lock_is_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as folder:
+            image, archive = Path(folder) / "game.iso", Path(folder) / "game.zar"
+            image.write_bytes(disc_image([("a.bin", b"a" * 300000)]))
+            partial = Path(folder) / "game.zar.part"
+
+            def finish_first(*_):
+                partial.write_bytes(b"finished archive")
+                partial.rename(archive)
+
+            with mock.patch.object(zar_convert.fcntl, "flock", finish_first):
+                with self.assertRaisesRegex(OSError, "game.zar is already being converted"):
+                    zar_convert.convert(image, archive, log=lambda *_: None)
+            self.assertEqual(archive.read_bytes(), b"finished archive")
+
     def test_convert_and_verify_xiso(self):
         with tempfile.TemporaryDirectory() as folder:
             image = Path(folder) / "game.iso"
@@ -122,6 +229,42 @@ class ConvertTest(unittest.TestCase):
             archive = Path(folder) / "game.zar"
             zar_convert.convert(image, archive, log=lambda *_: None)
             self.assertEqual(zar_convert.verify(image, archive), 1)
+
+    def test_verify_catches_every_difference(self):
+        big = bytearray(content("data/big.bin", 2500000))
+        original = [("default.xbe", b"XBEH"), ("data/big.bin", bytes(big)), ("data/c.bin", b"abc")]
+        big[2499999] ^= 1
+        cases = {
+            "DATA/BIG.BIN differs": [("default.xbe", b"XBEH"), ("data/big.bin", bytes(big)), ("data/c.bin", b"abc")],
+            "DATA/C.BIN differs": [("default.xbe", b"XBEH"), original[1], ("data/c.bin", b"abcd")],
+            "file lists differ: ['DATA/C.BIN']": original[:2],
+            "file lists differ: ['DATA/D.BIN']": original + [("data/d.bin", b"")],
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            image, other = Path(folder) / "game.iso", Path(folder) / "other.iso"
+            archive = Path(folder) / "other.zar"
+            image.write_bytes(disc_image(original))
+            zar_convert.convert(image, archive, log=lambda *_: None)
+            self.assertEqual(zar_convert.verify(image, archive), 3)
+            for message, files in cases.items():
+                with self.subTest(message):
+                    other.write_bytes(disc_image(files))
+                    zar_convert.convert(other, archive, log=lambda *_: None)
+                    with self.assertRaises(ValueError) as caught:
+                        zar_convert.verify(image, archive)
+                    self.assertEqual(str(caught.exception), message)
+
+    def test_verify_catches_one_flipped_bit_in_the_archive(self):
+        with tempfile.TemporaryDirectory() as folder:
+            image, archive = Path(folder) / "game.iso", Path(folder) / "game.zar"
+            image.write_bytes(disc_image([("noise.bin", content("noise.bin", 300000))]))
+            zar_convert.convert(image, archive, log=lambda *_: None)
+            data = bytearray(archive.read_bytes())
+            data[150000] ^= 1
+            archive.write_bytes(data)
+            with self.assertRaises(ValueError) as caught:
+                zar_convert.verify(image, archive)
+            self.assertEqual(str(caught.exception), "NOISE.BIN differs")
 
     def test_convert_keeps_empty_directories(self):
         source = xdvdfs.VirtualDisc([("default.xbe", 5, 0), ("media/a.txt", 3, 5)],
