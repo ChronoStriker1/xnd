@@ -290,6 +290,8 @@ def _parse_json_file(path, folder_title_id=None):
                 value=_parse_int(m.get("value", 0)) & 0xFFFFFFFF,
                 extra=_parse_int(m.get("offset", m.get("extra", 0))) & 0xFFFFFFFF,
             ))
+        if len(mem_ops) > MAX_MEM_OPS_PER_GAME:
+            raise ValueError(f"{path.name}: cheat {name!r} has {len(mem_ops)} memory ops (max {MAX_MEM_OPS_PER_GAME})")
         if xbe_patches or mem_ops:
             entries.append(CheatEntry(name=name, description=desc, xbe_patches=xbe_patches, memory=mem_ops))
     return title_id, entries
@@ -346,14 +348,14 @@ def serialize_cheats(entries):
     ops = []
     records = []
     for entry in entries:
+        if len(entry.memory) > MAX_MEM_OPS_PER_GAME:
+            raise ValueError(f"cheat {entry.name!r} has {len(entry.memory)} memory ops (max {MAX_MEM_OPS_PER_GAME})")
         start = len(ops)
-        room = max(0, MAX_MEM_OPS_PER_GAME - start)
-        selected_ops = entry.memory[:room]
-        for op in selected_ops:
+        for op in entry.memory:
             ops.append(CHEAT_OP.pack(op.op, op.addr, op.value, op.extra))
         name_b = entry.name.encode("utf-8", "replace")[:63].ljust(64, b"\x00")
         desc_b = entry.description.encode("utf-8", "replace")[:183].ljust(184, b"\x00")
-        records.append(CHEAT_RECORD.pack(entry.flags, start, len(selected_ops), name_b, desc_b))
+        records.append(CHEAT_RECORD.pack(entry.flags, start, len(entry.memory), name_b, desc_b))
     header = CHEAT_HEADER.pack(CHEATS_MAGIC, len(entries), CHEAT_RECORD.size, len(ops))
     return header + b"".join(records) + b"".join(ops)
 

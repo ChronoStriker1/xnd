@@ -122,6 +122,40 @@ class CheatsTest(unittest.TestCase):
             self.assertEqual(span[:8], disc.read(xbe_off - 8, 8))
             self.assertEqual(span[8:], out_xbe[:12])
 
+    def test_memory_cheats_are_not_silently_cut(self):
+        ops_a = [cheats.MemOp(3, 0x10000 + i * 4, i) for i in range(40)]
+        ops_b = [cheats.MemOp(3, 0x20000 + i * 4, i) for i in range(40)]
+        entries = [
+            cheats.CheatEntry(name="First", memory=ops_a),
+            cheats.CheatEntry(name="Second", memory=ops_b),
+        ]
+        blob = cheats.serialize_cheats(entries)
+        magic, count, rec_sz, op_count = cheats.CHEAT_HEADER.unpack_from(blob, 0)
+        self.assertEqual((magic, count, rec_sz, op_count), (b"XCH1", 2, 256, 80))
+        rec0 = cheats.CHEAT_RECORD.unpack_from(blob, cheats.CHEAT_HEADER.size)
+        rec1 = cheats.CHEAT_RECORD.unpack_from(blob, cheats.CHEAT_HEADER.size + cheats.CHEAT_RECORD.size)
+        self.assertEqual((rec0[1], rec0[2]), (0, 40))
+        self.assertEqual((rec1[1], rec1[2]), (40, 40))
+
+        too_big = cheats.CheatEntry(
+            name="Huge",
+            memory=[cheats.MemOp(3, 0x10000 + i * 4, i) for i in range(cheats.MAX_MEM_OPS_PER_GAME + 1)],
+        )
+        with self.assertRaisesRegex(ValueError, "max 64"):
+            cheats.serialize_cheats([too_big])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "53450036.json"
+            path.write_text(json.dumps({
+                "title_id": "53450036",
+                "cheats": [{
+                    "name": "Huge",
+                    "memory": [{"op": "write32", "addr": hex(0x10000 + i * 4), "value": str(i)} for i in range(65)],
+                }],
+            }))
+            with self.assertRaisesRegex(ValueError, "max 64"):
+                cheats._parse_json_file(path)
+
 
 if __name__ == "__main__":
     unittest.main()

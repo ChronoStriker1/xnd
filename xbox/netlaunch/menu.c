@@ -983,6 +983,18 @@ static bool load_game_cheats(menu_t *m, uint32_t game_vol)
     return true;
 }
 
+static uint32_t enabled_mem_op_count(const menu_t *m, uint32_t mask)
+{
+    uint32_t total = 0;
+    uint32_t limit = m->cheat_record_count < 32 ? m->cheat_record_count : 32;
+    for (uint32_t i = 0; i < limit; i++) {
+        if ((mask & (1u << i)) && (m->cheat_records[i].flags & CHEAT_FLAG_MEM)) {
+            total += m->cheat_records[i].mem_op_count;
+        }
+    }
+    return total;
+}
+
 static void stage_memory_cheats(menu_t *m, const game_record_t *g, uint32_t mask)
 {
     m->module->cheat_count = 0;
@@ -1002,7 +1014,12 @@ static void stage_memory_cheats(menu_t *m, const game_record_t *g, uint32_t mask
         if (!(r->flags & CHEAT_FLAG_MEM) || !r->mem_op_count) {
             continue;
         }
-        for (uint32_t k = 0; k < r->mem_op_count && out < NETDISK_MAX_CHEAT_OPS; k++) {
+        if (r->mem_op_count > NETDISK_MAX_CHEAT_OPS - out) {
+            snprintf(m->status, sizeof m->status, "Skipped %s (exceeds %u memory ops)",
+                     r->name, (unsigned)NETDISK_MAX_CHEAT_OPS);
+            continue;
+        }
+        for (uint32_t k = 0; k < r->mem_op_count; k++) {
             uint32_t idx = (uint32_t)r->mem_op_offset + k;
             if (idx >= m->cheat_op_count) {
                 break;
@@ -2509,10 +2526,17 @@ menu_choice_t run_menu(netdisk_t *module, const char *server, uint32_t *volume, 
                         if (g && m.cheat_loaded && m.cheat_sel >= 0 && m.cheat_sel < (int)m.cheat_record_count &&
                             m.cheat_sel < 32) {
                             uint32_t mask = get_cheat_mask(&m, g->title_id);
-                            mask ^= (1u << m.cheat_sel);
-                            set_cheat_mask(&m, g->title_id, mask);
-                            save_state(&m);
-                            m.status[0] = 0;
+                            uint32_t bit = 1u << m.cheat_sel;
+                            uint32_t next_mask = mask ^ bit;
+                            uint32_t ops = (next_mask & bit) ? enabled_mem_op_count(&m, next_mask) : 0;
+                            if (ops > NETDISK_MAX_CHEAT_OPS) {
+                                snprintf(m.status, sizeof m.status, "Cheat does not fit (%lu/%u memory ops)",
+                                         (unsigned long)ops, (unsigned)NETDISK_MAX_CHEAT_OPS);
+                            } else {
+                                set_cheat_mask(&m, g->title_id, next_mask);
+                                save_state(&m);
+                                m.status[0] = 0;
+                            }
                             dirty = true;
                         }
                     } else {
