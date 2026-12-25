@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Check the preserved research files against their recorded byte hashes."""
 
-import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -57,14 +56,5 @@ def verify(root: Path) -> int:
     return 0
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--root", type=Path, default=Path(__file__).resolve().parents[1],
-        help="Project root containing research/source-manifest.json",
-    )
-    return verify(parser.parse_args().root)
-
-
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(verify(Path(__file__).resolve().parents[1]))
