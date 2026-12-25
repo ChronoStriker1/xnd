@@ -8,6 +8,7 @@ import functools
 import hashlib
 import inspect
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -36,6 +37,7 @@ IGDB_TOKEN_URL = "https://id.twitch.tv/oauth2/token"
 IGDB_GAMES_URL = "https://api.igdb.com/v4/games"
 IGDB_XBOX_PLATFORM = 11
 USER_AGENT = "xnd"
+_logger = logging.getLogger(__name__)
 
 REGION_NAMES = {1: "North America", 2: "Japan", 4: "Europe"}
 REGION_ALIASES = {"usa": "North America", "ntsc-u": "North America", "north america": "North America",
@@ -490,9 +492,11 @@ class Metadata:
                     miss_marker.write_bytes(b"")
             else:
                 self._network_error = True
+                _logger.warning("metadata fetch failed for %s: %s", url, err)
             return None
-        except (OSError, ValueError):
+        except (OSError, ValueError) as err:
             self._network_error = True
+            _logger.warning("metadata fetch failed for %s: %s", url, err)
             return None
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(body)

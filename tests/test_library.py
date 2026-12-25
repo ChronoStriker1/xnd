@@ -304,6 +304,19 @@ class LibraryTest(unittest.TestCase):
                 self.assertIs(third[0], second[0])
                 self.assertIs(third[1], second[1])
 
+    def test_fetch_logs_url_and_error_on_network_failure(self):
+        import urllib.error
+
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = library.Metadata(Path(tmp) / "cache", offline=False)
+            url = "https://example.invalid/gamedb.json"
+            with mock.patch.object(
+                library.urllib.request, "urlopen", side_effect=urllib.error.URLError("dns down")
+            ), self.assertLogs("library", level="WARNING") as logs:
+                result = meta.fetch(url, Path(tmp) / "cache" / "out.json")
+            self.assertIsNone(result)
+            self.assertTrue(any(url in msg and "dns down" in msg for msg in logs.output))
+
 
 class CoverFileTests(unittest.TestCase):
     def test_cover_is_read_from_its_cache_file(self):
