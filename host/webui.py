@@ -1,6 +1,7 @@
 """Lightweight dependency-free Web UI and JSON API for XND library, telemetry, cheats, and metadata."""
 
 import base64
+import gzip
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -12,6 +13,7 @@ import threading
 import time
 import urllib.error
 import urllib.parse
+import zlib
 
 import cheats as cheats_mod
 import library
@@ -37,6 +39,25 @@ def bgra_to_bmp(bgra, width=library.COVER_WIDTH, height=library.COVER_HEIGHT):
         40, width, -height, 1, 32, 0, len(bgra), 2835, 2835, 0, 0,
     )
     return header + bgra
+
+
+def accepts_gzip(header):
+    for item in header.lower().split(","):
+        coding, _, weight = item.partition(";")
+        if coding.strip() == "gzip":
+            return not re.fullmatch(r"\s*q\s*=\s*0(\.0*)?\s*", weight)
+    return False
+
+
+def web_cover(game):
+    body = game.cover_file
+    if body.startswith(b"\xff\xd8\xff"):
+        kind = "image/jpeg"
+    elif body.startswith(b"\x89PNG\r\n\x1a\n"):
+        kind = "image/png"
+    else:
+        kind, body = "image/bmp", bgra_to_bmp(game.cover)
+    return kind, body, f"{zlib.crc32(body):08x}"
 
 
 def game_to_dict(game, metadata, cheats_by_title=None):
@@ -66,6 +87,7 @@ def game_to_dict(game, metadata, cheats_by_title=None):
         "summary": info.summary,
         "sources": list(info.sources),
         "has_cover": bool(game.cover),
+        "cover_version": web_cover(game)[2] if game.cover else "",
         "override": override,
     }
 
@@ -203,6 +225,7 @@ main{padding:14px 18px 40px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(275px,1fr));gap:12px}
 .card{display:flex;gap:12px;background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:10px;
   cursor:pointer;transition:border-color .15s,transform .12s}
+.card[hidden]{display:none}
 .card:hover{border-color:var(--accent);transform:translateY(-1px)}
 .thumb{width:64px;height:90px;flex:0 0 64px;border-radius:5px;background:#0a0f0c;border:1px solid var(--border);
   object-fit:contain;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:11px;text-align:center}
@@ -379,7 +402,6 @@ let GAMES = [];
 let IGDB_OK = false;
 let FILTER_MODE = 'all';
 let CURRENT = null;
-let COVER_BUST = Date.now();
 
 function toast(msg, ms=3400){
   const el = document.getElementById('toast');
@@ -475,6 +497,7 @@ async function loadGames(){
     sp.textContent = IGDB_OK ? 'Ready • IGDB connected' : 'Ready • IGDB not configured';
     sp.className = 'pill live';
   }
+  buildCards();
   renderGrid();
 }
 
@@ -487,7 +510,7 @@ function duplicateTitleIds(){
 function renderGrid(){
   const q = document.getElementById('filterInput').value.trim().toLowerCase();
   const dupes = duplicateTitleIds();
-  const list = GAMES.filter(g => {
+  const shown = new Set(GAMES.filter(g => {
     if(FILTER_MODE === 'no-igdb' && g.sources.includes('igdb')) return false;
     if(FILTER_MODE === 'no-cover' && g.has_cover) return false;
     if(FILTER_MODE === 'cheats' && !(g.cheat_count > 0)) return false;
@@ -500,11 +523,16 @@ function renderGrid(){
       || (g.serial||'').toLowerCase().includes(q)
       || (g.title_id||'').toLowerCase().includes(q)
       || (g.format||'').toLowerCase().includes(q);
-  });
+  }));
+  for(const g of GAMES) g.card.toggleAttribute('hidden', !shown.has(g));
+}
+
+function buildCards(){
+  const dupes = duplicateTitleIds();
   const grid = document.getElementById('grid');
   grid.innerHTML = '';
-  for(const g of list){
-    const card = document.createElement('div');
+  for(const g of GAMES){
+    const card = g.card = document.createElement('div');
     card.className = 'card';
     card.onclick = () => openModal(g);
     let thumb;
@@ -512,7 +540,7 @@ function renderGrid(){
       thumb = document.createElement('img');
       thumb.className = 'thumb';
       thumb.loading = 'lazy';
-      thumb.src = `/api/cover/${g.volume}?v=${COVER_BUST}`;
+      thumb.src = `/api/cover/${g.volume}?v=${g.cover_version}`;
       thumb.alt = '';
     } else {
       thumb = document.createElement('div');
@@ -583,7 +611,7 @@ function openModal(g){
   document.getElementById('mXbe').textContent = `XBE: ${g.xbe_title} • ID ${g.title_id}`;
   document.getElementById('mSources').textContent = `Sources: ${g.sources.join(', ') || 'none'}`;
   const img = document.getElementById('mCover');
-  img.src = g.has_cover ? `/api/cover/${g.volume}?v=${COVER_BUST}` : '';
+  img.src = g.has_cover ? `/api/cover/${g.volume}?v=${g.cover_version}` : '';
   img.style.visibility = g.has_cover ? 'visible' : 'hidden';
 
   const ov = g.override || {};
@@ -786,7 +814,6 @@ async function applyIgdbMatch(igdbId){
     });
     const data = await r.json();
     if(!r.ok) throw new Error(data.error || 'Failed to apply match');
-    COVER_BUST = Date.now();
     await loadGames();
     const updated = GAMES.find(x => x.volume === CURRENT.volume);
     if(updated) openModal(updated);
@@ -839,7 +866,6 @@ async function saveManual(){
     });
     const data = await r.json();
     if(!r.ok) throw new Error(data.error || 'Save failed');
-    COVER_BUST = Date.now();
     await loadGames();
     const updated = GAMES.find(x => x.volume === CURRENT.volume);
     if(updated) openModal(updated);
@@ -857,7 +883,6 @@ async function resetOverride(){
     const r = await fetch(`/api/games/${CURRENT.volume}/override`, {method: 'DELETE'});
     const data = await r.json();
     if(!r.ok) throw new Error(data.error || 'Reset failed');
-    COVER_BUST = Date.now();
     await loadGames();
     const updated = GAMES.find(x => x.volume === CURRENT.volume);
     if(updated) openModal(updated);
@@ -874,7 +899,6 @@ async function rescanLibrary(){
     const r = await fetch('/api/rescan', {method: 'POST'});
     const data = await r.json();
     if(!r.ok) throw new Error(data.error || 'Rescan failed');
-    COVER_BUST = Date.now();
     await loadGames();
     toast(data.deferred ? 'Game is active — rescan deferred' : `Library rescanned (${data.games} games)`);
   } catch(e){
@@ -926,11 +950,19 @@ def make_handler(get_games, metadata, reload_library, activity, log=None, teleme
         def log_message(self, fmt, *args):
             pass
 
-        def _send(self, status, content_type, body):
+        def _send(self, status, content_type, body, cache="no-store"):
+            text = not content_type.startswith("image/")
+            packed = text and len(body) > 1024 and accepts_gzip(self.headers.get("Accept-Encoding", ""))
+            if packed:
+                body = gzip.compress(body, 1)
             self.send_response(status)
+            if text:
+                self.send_header("Vary", "Accept-Encoding")
+            if packed:
+                self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache)
             self.end_headers()
             self.wfile.write(body)
 
@@ -1035,11 +1067,12 @@ def make_handler(get_games, metadata, reload_library, activity, log=None, teleme
                 if game is None or not game.cover:
                     self._send(HTTPStatus.NOT_FOUND, "text/plain", b"no cover")
                     return
-                bmp = bgra_to_bmp(game.cover)
-                if not bmp:
+                kind, body, version = web_cover(game)
+                if not body:
                     self._send(HTTPStatus.NOT_FOUND, "text/plain", b"invalid cover")
                     return
-                self._send(HTTPStatus.OK, "image/bmp", bmp)
+                current = parsed.query == f"v={version}"
+                self._send(HTTPStatus.OK, kind, body, "public, max-age=31536000, immutable" if current else "no-store")
                 return
             if path == "/api/igdb/search":
                 if not metadata or not metadata.igdb_credentials or metadata.offline:
