@@ -156,6 +156,9 @@ static uint32_t jmp_target(uint32_t at)
 
 static netdisk_t *find_module(uint32_t stub)
 {
+    if (!stub) {
+        return NULL;
+    }
     const uint8_t *p = (const uint8_t *)stub;
     static const uint8_t prologue[] = {0x60, 0x9C, 0xFC, 0xE8};
     if (memcmp(p, prologue, sizeof prologue) != 0 || p[10] != 0xFF || p[11] != 0x25) {
@@ -590,7 +593,8 @@ int main(void)
 
     if (incoming && incoming->mode == MODE_VERIFY) {
         uint32_t hook_addr = cdrom_create_for_kernel(XboxKrnlVersion.Build);
-        netdisk_t *m = hook_addr ? find_module(jmp_target(hook_addr)) : NULL;
+        uint32_t target = hook_addr ? jmp_target(hook_addr) : 0;
+        netdisk_t *m = target ? find_module(target) : NULL;
         if (!m) {
             say("after relaunch: resident module not found\nRESULT FAIL\n");
             finish(60);
