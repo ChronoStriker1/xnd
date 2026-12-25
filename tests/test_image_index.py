@@ -234,6 +234,32 @@ class ImageIndexTest(unittest.TestCase):
         self.assertEqual((len(results), len(set(results)), results[0][0]), (8, 1, OK))
         self.assertEqual(self.opened, ["alpha.zar"])
 
+    def test_launching_another_game_closes_the_last_one(self):
+        self.start()
+        _, _, patch = controllers = nlserve.make_library_controllers([self.games], self.metadata, self.log.append)
+        controllers[0](self.volumes)
+        alpha, beta = self.volumes[0], self.volumes[1]
+        patch(self.volumes, 0, 0)
+        first = self.read(0)
+        self.assertEqual(first[0], OK)
+        patch(self.volumes, 0, 0)
+        self.assertIsNotNone(alpha.disc)
+        patch(self.volumes, 1, 0)
+        self.assertEqual(self.read(1)[0], OK)
+        self.assertIsNone(alpha.disc)
+        self.assertIsNotNone(beta.disc)
+        self.assertEqual(self.read(0), first)
+
+    def test_replaced_images_are_not_kept(self):
+        cache = {}
+        metadata = library.Metadata(self.root / "cache", offline=True)
+        for name in ("Gamma", "Delta", "Omega"):
+            self.opened = []
+            self.replace(self.alpha, 0x41410003, name)
+            games = library.scan([self.games], metadata, lambda record: None, previous=cache)
+            self.assertEqual([g.xbe_title for g in games], [name, "Beta"])
+        self.assertEqual(len(cache), 2)
+
     def test_index_that_cannot_be_written_does_not_stop_the_start(self):
         self.index.with_name("images.idx.part").mkdir(parents=True)
         self.start()
