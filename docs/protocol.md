@@ -91,7 +91,7 @@ The catalog volume starts with a 16-byte header: magic `NLC1`, game count (4 byt
 | 4 | volume number |
 | 4 | title ID from the XBE certificate |
 | 8 | game partition size |
-| 4 | XBE region mask |
+| 4 | flags: bits 0–2 XBE region mask, bits 3–30 cover art tag (0 if absent), bit 31 has-cheats |
 | 4 | cover size in bytes, or 0 |
 | 16 | serial, such as `AT-001` |
 | 128 | title |

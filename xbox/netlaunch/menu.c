@@ -17,6 +17,7 @@
 #define CHEATS_MAGIC 0x31484358u
 #define CHEAT_FLAG_XBE 1u
 #define CHEAT_FLAG_MEM 2u
+#define GAME_FLAG_COVER_TAG_MASK 0x7FFFFFF8u
 #define GAME_FLAG_HAS_CHEATS 0x80000000u
 #define MAX_CHEAT_MASKS 128
 #define MAX_GENRES 48
@@ -1106,6 +1107,7 @@ static bool fetch_cover_now(menu_t *m, int game_idx)
     if (!s) {
         return false;
     }
+    uint32_t want_tag = m->games[game_idx].xbe_regions & GAME_FLAG_COVER_TAG_MASK;
     char cpath[96];
     cover_cache_path(&m->games[game_idx], cpath, sizeof cpath);
     bool from_disk = false;
@@ -1114,8 +1116,10 @@ static bool fetch_cover_now(menu_t *m, int game_idx)
         SDL_LockSurface(s);
         size_t got = fread(s->pixels, 1, bytes, cf);
         SDL_UnlockSurface(s);
+        uint32_t disk_tag = 0;
+        size_t tag_got = fread(&disk_tag, 1, sizeof disk_tag, cf);
         fclose(cf);
-        if (got == bytes) {
+        if (got == bytes && (want_tag == 0 || (tag_got == sizeof disk_tag && disk_tag == want_tag))) {
             from_disk = true;
         }
     }
@@ -1142,6 +1146,9 @@ static bool fetch_cover_now(menu_t *m, int game_idx)
             SDL_LockSurface(s);
             fwrite(s->pixels, 1, bytes, wf);
             SDL_UnlockSurface(s);
+            if (want_tag != 0) {
+                fwrite(&want_tag, 1, sizeof want_tag, wf);
+            }
             fclose(wf);
         }
     }

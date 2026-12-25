@@ -98,6 +98,25 @@ class LibraryTest(unittest.TestCase):
         with_cheats = library.RECORD.unpack_from(library.catalog([game], {0x41540001: ["cheat"]}), 16)
         self.assertEqual(with_cheats[3], 0x80000007)
 
+    def test_catalog_cover_tag_changes_with_cover_and_preserves_region_and_cheats(self):
+        info = library.GameInfo(title="OutRun 2")
+        disc = types.SimpleNamespace(size=4096)
+        cover_a = b"\x11\x22\x33\xff" * (library.COVER_WIDTH * library.COVER_HEIGHT)
+        cover_b = b"\x44\x55\x66\xff" * (library.COVER_WIDTH * library.COVER_HEIGHT)
+        game_a = library.Game(Path("/x/outrun.iso"), disc, 0x53450036, "OutRun2", 5, info, cover_a, volume=0)
+        game_b = library.Game(Path("/x/outrun.iso"), disc, 0x53450036, "OutRun2", 5, info, cover_b, volume=0)
+        flags_a = library.RECORD.unpack_from(library.catalog([game_a], {0x53450036: ["c"]}), 16)[3]
+        flags_b = library.RECORD.unpack_from(library.catalog([game_b], {0x53450036: ["c"]}), 16)[3]
+        tag_a = flags_a & 0x7FFFFFF8
+        tag_b = flags_b & 0x7FFFFFF8
+        self.assertNotEqual(tag_a, 0)
+        self.assertNotEqual(tag_b, 0)
+        self.assertNotEqual(tag_a, tag_b)
+        self.assertEqual(flags_a & 0x7, 5)
+        self.assertEqual(flags_b & 0x7, 5)
+        self.assertEqual(flags_a & 0x80000000, 0x80000000)
+        self.assertEqual(flags_b & 0x80000000, 0x80000000)
+
     def test_volume_numbers_survive_added_games_and_restarts(self):
         game = lambda name: library.Game(Path("/games") / name, None, 0, name, 0, library.GameInfo())
         numbers = lambda games: {g.path.name: g.volume for g in games}

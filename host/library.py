@@ -19,11 +19,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 SECTOR = 2048
 XDVDFS_MAGIC = b"MICROSOFT*XBOX*MEDIA"
 REDUMP_GAME_PARTITION = 0x18300000
 IMAGE_SUFFIXES = {".iso", ".xiso", ".zar", ".cci"}
+GAME_FLAG_REGION_MASK = 0x7
+GAME_FLAG_COVER_TAG_MASK = 0x7FFFFFF8
 GAME_FLAG_HAS_CHEATS = 0x80000000
 DISC_RE = re.compile(r"(?:[\(\[\s_-]+|^)(?:disc|disk|cd)\s*(\d+)(?:[\)\]\s_-]|$)", re.IGNORECASE)
 COVER_WIDTH, COVER_HEIGHT = 192, 272
@@ -234,6 +237,7 @@ class Game:
     disc_num: int = 0
     disc_total: int = 0
     cover_file: bytes = b""
+    cover_tag: int = 0
 
     @property
     def size(self):
@@ -1001,6 +1005,14 @@ def scan(folders, metadata, log=print, previous=None):
                 bgra_cache = None
             game = Game(path, disc, title_id, xbe_title, regions, info, cover_pixels(cover, bgra_cache))
             game.cover_file = cover if cover and len(cover) <= COVER_WIDTH * COVER_HEIGHT * 4 else b""
+            if game.cover:
+                if cover:
+                    game.cover_tag = cover_tag_for(cover)
+                else:
+                    try:
+                        game.cover_tag = cover_tag_for(game.cover[:])
+                    except OSError:
+                        game.cover_tag = 0
             game._override_tag = tag
             game._lookup_incomplete = bool(getattr(metadata, "_last_lookup_incomplete", False))
             if key is not None:
@@ -1058,11 +1070,28 @@ def assign_volumes(games, store=None):
     return games
 
 
+def cover_tag_for(data):
+    return (zlib.crc32(data) & 0x0FFFFFFF) or 1
+
+
 def catalog(games, cheats_by_title=None):
     parts = [CATALOG_HEADER.pack(CATALOG_MAGIC, len(games), RECORD.size, COVER_WIDTH, COVER_HEIGHT)]
     for game in games:
         info = game.info
-        flags = game.xbe_regions & ~GAME_FLAG_HAS_CHEATS
+        flags = game.xbe_regions & GAME_FLAG_REGION_MASK
+        if game.cover:
+            tag = getattr(game, "cover_tag", 0)
+            if not tag:
+                source = getattr(game, "cover_file", b"")
+                if not source:
+                    try:
+                        source = game.cover[:]
+                    except OSError:
+                        source = b""
+                if source:
+                    tag = cover_tag_for(source)
+            if tag:
+                flags |= (tag << 3) & GAME_FLAG_COVER_TAG_MASK
         if cheats_by_title and cheats_by_title.get(game.title_id):
             flags |= GAME_FLAG_HAS_CHEATS
         parts.append(RECORD.pack(
