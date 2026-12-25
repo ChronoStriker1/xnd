@@ -38,13 +38,14 @@ class ZArchiveReader:
         self.handle.seek(-FOOTER.size, 2)
         footer = FOOTER.unpack(self.handle.read(FOOTER.size))
         (data_off, data_size, rec_off, rec_size, names_off, names_size, tree_off, tree_size,
-         _, _, _, _, _, total, version, magic) = footer
+         _, _, _, _, digest, total, version, magic) = footer
         if magic != MAGIC or version != VERSION:
             raise ValueError(f"{path} is not a ZArchive")
         if total != self.handle.seek(0, 2):
             raise ValueError(f"{path} is truncated")
         if rec_size % RECORD.size or tree_size % ENTRY.size or max(rec_size, names_size, tree_size) > MAX_TABLE:
             raise ValueError(f"{path} has a bad table size")
+        self.digest = digest.hex()
         self.data_offset, self.data_size = data_off, data_size
         self.records = self._read(rec_off, rec_size)
         self.names = self._read(names_off, names_size)

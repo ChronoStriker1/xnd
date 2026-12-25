@@ -398,6 +398,10 @@ def probe_image(path):
     return PartitionFile(path, offset), title_id, name, regions
 
 
+def archive_entry(probed):
+    return [probed[0].size, *probed[1:], probed[0].archive.digest]
+
+
 class IndexedArchive:
     kind = ArchiveDisc.kind
     crc32 = 0
@@ -415,7 +419,7 @@ class IndexedArchive:
             probed = probe_image(self.path)
         except Exception as error:
             raise OSError(f"cannot open {self.path.name}: {error!r}") from error
-        if probed is None or [probed[0].size, *probed[1:]] != self.entry[3:]:
+        if probed is None or archive_entry(probed) != self.entry[3:]:
             self.entry[:3] = [0, 0, 0]
             self.store.unlink(missing_ok=True)
             raise OSError(f"{self.path.name} is not the image that was indexed")
@@ -437,7 +441,7 @@ class IndexedArchive:
 def index_layout():
     import xdvdfs
     import zarchive
-    return "".join(map(inspect.getsource, (xdvdfs, zarchive, ArchiveDisc, probe_image, read_certificate)))
+    return "".join(map(inspect.getsource, (xdvdfs, zarchive, ArchiveDisc, probe_image, read_certificate, archive_entry)))
 
 
 def index_digest(body):
@@ -465,8 +469,8 @@ def probe_indexed(path, stamp, index, store):
         probed = probe_image(path)
         if probed is None or probed[0].kind != ArchiveDisc.kind:
             return probed
-        entry = [*stamp, probed[0].size, *probed[1:]]
-    return IndexedArchive(path, entry, store), *entry[4:]
+        entry = [*stamp, *archive_entry(probed)]
+    return IndexedArchive(path, entry, store), *entry[4:7]
 
 
 class Metadata:
