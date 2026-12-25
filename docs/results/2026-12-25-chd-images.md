@@ -28,4 +28,4 @@ The server's disk was busy converting other images during both runs.
 
 ## Interpretation
 
-The 007 picture came back after quitting and the server logged no errors, so the lost picture is probably the game's video mode and the capture device rather than the image format. That is not proven.
+The 007 signal dropped again after the intro on a second run, this time from the live server and with the capture device otherwise working. With no picture, pressing A still made the game read about 680 more blocks, and the dashboard picture returned after quitting. The game therefore keeps running, and the capture device probably cannot show the video mode it switches to. That is not proven. The second run had 75 resends and no errors by 1,859 reads; the cause of the resends was not established.
