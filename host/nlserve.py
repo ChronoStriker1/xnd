@@ -474,7 +474,7 @@ def library_signature(folders, image_files_fn, cheat_folders=(), overrides_path=
             st = path.stat()
         except OSError:
             continue
-        sig.append((str(path), st.st_mtime_ns, st.st_size))
+        sig.append((str(path), st.st_mtime_ns, st.st_ctime_ns, st.st_size))
     for root in cheat_folders:
         root = Path(root)
         if not root.is_dir():
@@ -513,6 +513,7 @@ def make_library_controllers(folders, metadata, log, cheat_folders=(), min_refre
 
     def load_into(volumes):
         with lock:
+            sig = library_signature(folders, library.image_files, cheat_folders, overrides_path)
             games = library.scan(folders, metadata, log, previous=state["game_cache"])
             by_title = cheats.scan_cheats(cheat_folders, log) if cheat_folders else {}
             if activity is not None and activity.get("playing"):
@@ -530,7 +531,7 @@ def make_library_controllers(folders, metadata, log, cheat_folders=(), min_refre
             state["game_cheats"] = {g.volume: by_title.get(g.title_id, []) for g in games}
             state["cheats_by_title"] = by_title
             state["patch_cache"] = {}
-            state["sig"] = library_signature(folders, library.image_files, cheat_folders, overrides_path)
+            state["sig"] = sig
             state["last_check"] = time.monotonic()
             return games
 

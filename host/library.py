@@ -3,7 +3,9 @@
 import bisect
 import copy
 from dataclasses import dataclass, field
+import functools
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -394,6 +396,81 @@ def probe_image(path):
         handle.seek(offset + sector * SECTOR)
         title_id, name, regions = read_certificate(handle.read(min(size, 1 << 20)))
     return PartitionFile(path, offset), title_id, name, regions
+
+
+def archive_entry(probed):
+    return [probed[0].size, *probed[1:], probed[0].archive.digest]
+
+
+class IndexedArchive:
+    kind = ArchiveDisc.kind
+    crc32 = 0
+
+    def __init__(self, path, entry, store):
+        self.path = path
+        self.entry = entry
+        self.store = store
+        self.size = entry[3]
+        self.disc = None
+        self.lock = threading.Lock()
+
+    def _open(self):
+        try:
+            probed = probe_image(self.path)
+        except Exception as error:
+            raise OSError(f"cannot open {self.path.name}: {error!r}") from error
+        if probed is None or archive_entry(probed) != self.entry[3:]:
+            self.entry[:3] = [0, 0, 0]
+            self.store.unlink(missing_ok=True)
+            raise OSError(f"{self.path.name} is not the image that was indexed")
+        return probed[0]
+
+    def read(self, offset, length):
+        with self.lock:
+            if self.disc is None:
+                self.disc = self._open()
+            disc = self.disc
+        try:
+            return disc.read(offset, length)
+        except OSError:
+            self.disc = None
+            raise
+
+
+@functools.cache
+def index_layout():
+    import xdvdfs
+    import zarchive
+    return "".join(map(inspect.getsource, (xdvdfs, zarchive, ArchiveDisc, probe_image, read_certificate, archive_entry)))
+
+
+def index_digest(body):
+    return hashlib.sha256(index_layout().encode() + body).hexdigest().encode()
+
+
+def load_index(store):
+    try:
+        digest, _, body = store.read_bytes().partition(b"\n")
+        return json.loads(body) if digest == index_digest(body) else {}
+    except OSError:
+        return {}
+
+
+def save_index(store, entries):
+    body = json.dumps(entries).encode()
+    partial = store.with_name(store.name + ".part")
+    partial.write_bytes(index_digest(body) + b"\n" + body)
+    partial.replace(store)
+
+
+def probe_indexed(path, stamp, index, store):
+    entry = index.get(str(path), [])
+    if entry[:3] != stamp:
+        probed = probe_image(path)
+        if probed is None or probed[0].kind != ArchiveDisc.kind:
+            return probed
+        entry = [*stamp, *archive_entry(probed)]
+    return IndexedArchive(path, entry, store), *entry[4:7]
 
 
 class Metadata:
@@ -820,10 +897,12 @@ def scan(folders, metadata, log=print, previous=None):
     games = []
     cache = previous if previous is not None else {}
     has_overrides = hasattr(metadata, "override_for")
+    store = metadata.cache / "images.idx" if getattr(metadata, "cache", None) else None
+    index = load_index(store) if store else {}
     for path in image_files(folders):
         try:
             st = path.stat()
-            key = (str(path), st.st_mtime_ns, st.st_size)
+            key = (str(path), st.st_mtime_ns, st.st_ctime_ns, st.st_size)
         except OSError:
             key = None
         cached = cache.get(key) if key is not None else None
@@ -836,7 +915,7 @@ def scan(folders, metadata, log=print, previous=None):
             disc, title_id, xbe_title, regions = cached.disc, cached.title_id, cached.xbe_title, cached.xbe_regions
         else:
             try:
-                probed = probe_image(path)
+                probed = probe_indexed(path, list(key[1:]), index, store) if key and store else probe_image(path)
             except Exception as error:
                 log({"event": "image-skipped", "file": path.name, "error": str(error) or type(error).__name__})
                 continue
@@ -860,6 +939,12 @@ def scan(folders, metadata, log=print, previous=None):
         games.append(game)
         log({"event": "image-indexed", "file": path.name, "serial": game.serial, "title": info.title,
              "sources": info.sources, "cover": bool(game.cover)})
+    entries = {str(game.path): game.disc.entry for game in games if getattr(game.disc, "entry", None)}
+    if store and entries != index:
+        try:
+            save_index(store, entries)
+        except OSError as error:
+            log({"event": "image-index-not-saved", "error": str(error)})
     return assign_disc_groups(games)
 
 
