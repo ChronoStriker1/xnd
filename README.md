@@ -135,7 +135,8 @@ The probe needs an [nxdk](https://github.com/XboxDev/nxdk) checkout, by default 
 python3 host/nlserve.py --pattern 33554435 --log local/runs/server.jsonl
 PATH="$NXDK_DIR/bin:$PATH" make -C xbox/netprobe NLR1_SERVER=<server address>
 XBOX_FTP_USER=... XBOX_FTP_PASSWORD=... \
-  python3 host/xbox_deploy.py build/netprobe/default.xbe --name netprobe --host <xbox address> --launch
+  python3 host/xbox_deploy.py --host <xbox address> \
+  build/netprobe/default.xbe=netprobe/default.xbe --launch netprobe/default.xbe
 ```
 
 The deploy tool writes only under `E:\XND` (or an allowed `--root`), reads the file back before launching, and launches through the dashboard FTP server's `SITE EXEC`. The probe prints its result on screen and sends it to the server log, stops the NIC, and returns to the dashboard after 20 seconds. `--image FILE` serves a real image instead of the test pattern.
