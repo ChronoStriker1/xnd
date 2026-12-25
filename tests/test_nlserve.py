@@ -354,6 +354,43 @@ class UdpTest(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<4sIiII", r2[0])[2], nlserve.OK)
         self.assertEqual(volumes[0].read(0, 4), b"AAAA")
 
+    def test_playing_expires_after_console_goes_silent(self):
+        import library
+        from unittest import mock
+        from test_library import fake_xiso
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            games_dir = root / "games"
+            games_dir.mkdir()
+            (games_dir / "game.iso").write_bytes(fake_xiso(0x53450036, "OutRun2", 1))
+            meta = library.Metadata(root / "cache", offline=True)
+            tel = nlserve.Telemetry()
+            activity = {"playing": False, "telemetry": tel}
+            load_into, _, _ = nlserve.make_library_controllers(
+                [games_dir], meta, lambda *_: None, activity=activity)
+            volumes = {}
+            self.assertIsNotNone(load_into(volumes))
+            sock = types.SimpleNamespace(sendto=lambda *_: None, recvfrom=lambda *_: (_ for _ in ()).throw(BlockingIOError))
+            now = [1000.0]
+            with mock.patch.object(nlserve.time, "time", side_effect=lambda: now[0]):
+                nlserve.serve_datagram(sock, self.request(nlserve.OP_READ, 1, 16, 0, 0), ("127.0.0.1", 1),
+                                       volumes, lambda *_: None, False, None, None, activity, [])
+                self.assertTrue(activity["playing"])
+                self.assertIsNone(load_into(volumes))
+
+                now[0] = 1100.0
+                trace = self.request(nlserve.OP_LOG, 0, 5, 0, 0) + b"alive"
+                nlserve.serve_datagram(sock, trace, ("127.0.0.1", 1),
+                                       volumes, lambda *_: None, False, None, None, activity, [])
+                now[0] = 1150.0
+                self.assertIsNone(load_into(volumes))
+
+                now[0] = 1221.0
+                self.assertFalse(tel.snapshot()["playing"])
+                self.assertIsNotNone(load_into(volumes))
+                self.assertFalse(activity["playing"])
+
 
 if __name__ == "__main__":
     unittest.main()

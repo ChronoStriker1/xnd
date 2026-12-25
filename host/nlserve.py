@@ -35,6 +35,24 @@ MAX_READ = 65536
 MAX_LOG = 4096
 SECTOR = 2048
 KIND_PATTERN, KIND_FILE = 0, 1
+PLAYING_TIMEOUT = 120.0
+
+
+def is_playing(activity, now=None):
+    if not activity or not activity.get("playing"):
+        return False
+    last_seen = activity.get("last_seen")
+    if last_seen is None:
+        telemetry = activity.get("telemetry")
+        if telemetry is not None and telemetry.last_seen:
+            last_seen = telemetry.last_seen
+    if last_seen is not None:
+        if now is None:
+            now = time.time()
+        if now - last_seen >= PLAYING_TIMEOUT:
+            activity["playing"] = False
+            return False
+    return True
 
 
 class Telemetry:
@@ -133,7 +151,7 @@ class Telemetry:
             idle_sec = round(now - self.last_seen, 1) if self.last_seen else None
             return {
                 "connected": bool(self.last_seen and (now - self.last_seen) < 30.0),
-                "playing": self.playing and bool(self.last_seen and (now - self.last_seen) < 120.0),
+                "playing": self.playing and bool(self.last_seen and (now - self.last_seen) < PLAYING_TIMEOUT),
                 "peer": self.peer,
                 "idle_sec": idle_sec,
                 "started_at": self.started_at,
@@ -408,6 +426,8 @@ def serve_datagram(sock, data, peer, volumes, log, trace, refresh, patch_handler
     if len(data) > UDP_REQUEST.size and data[:4] == UDP_MAGIC and UDP_REQUEST.unpack_from(data)[1] == OP_LOG:
         value = UDP_REQUEST.unpack_from(data)[2]
         text = data[UDP_REQUEST.size:].decode("utf-8", "replace")
+        if isinstance(activity, dict):
+            activity["last_seen"] = time.time()
         if telemetry is not None:
             telemetry.record_trace(peer[0], text, value)
         log({"event": "xbox-trace", "peer": peer[0], "text": text, "value": f"{value:08x}"})
@@ -415,6 +435,7 @@ def serve_datagram(sock, data, peer, volumes, log, trace, refresh, patch_handler
     if len(data) == UDP_REQUEST.size and data[:4] == UDP_MAGIC:
         _, op, _, _, _, volume = UDP_REQUEST.unpack(data)
         if activity is not None:
+            activity["last_seen"] = time.time()
             if op == OP_INFO and volume == CATALOG_VOLUME:
                 activity["playing"] = False
             elif volume < CHEATS_VOLUME and op in (OP_READ, OP_SET_PATCH):
@@ -528,7 +549,7 @@ def make_library_controllers(folders, metadata, log, cheat_folders=(), min_refre
             sig = library_signature(folders, library.image_files, cheat_folders, overrides_path)
             games = library.scan(folders, metadata, log, previous=state["game_cache"])
             by_title = cheats.scan_cheats(cheat_folders, log) if cheat_folders else {}
-            if activity is not None and activity.get("playing"):
+            if is_playing(activity):
                 log({"event": "library-reload-deferred", "reason": "game-active"})
                 return None
             cache = getattr(metadata, "cache", None)
@@ -548,7 +569,7 @@ def make_library_controllers(folders, metadata, log, cheat_folders=(), min_refre
             return games
 
     def refresh(volumes):
-        if activity is not None and activity.get("playing"):
+        if is_playing(activity):
             return False
         now = time.monotonic()
         if min_refresh_interval and now - state["last_check"] < min_refresh_interval:

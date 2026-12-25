@@ -17,6 +17,7 @@ import zlib
 
 import cheats as cheats_mod
 import library
+import nlserve
 
 MAX_BODY_BYTES = 7 * 1024 * 1024  # allows up to 5 MiB base64-encoded cover/patch + JSON fields
 TITLE_ID_RE = re.compile(r"^[0-9A-Fa-f]{8}$")
@@ -1012,7 +1013,7 @@ def make_handler(get_games, metadata, reload_library, activity, log=None, teleme
                 else:
                     snap = {
                         "connected": False,
-                        "playing": bool(activity and activity.get("playing")),
+                        "playing": nlserve.is_playing(activity),
                         "peer": "",
                         "idle_sec": None,
                         "volume": None,
@@ -1036,7 +1037,7 @@ def make_handler(get_games, metadata, reload_library, activity, log=None, teleme
                 games = [game_to_dict(g, metadata, by_title) for g in get_games()]
                 self._json(HTTPStatus.OK, {
                     "games": games,
-                    "playing": bool(activity and activity.get("playing")),
+                    "playing": nlserve.is_playing(activity),
                     "igdb_configured": bool(metadata and metadata.igdb_credentials and not metadata.offline),
                     "overrides_error": metadata.overrides_error() if hasattr(metadata, "overrides_error") else "",
                 })
