@@ -209,7 +209,7 @@ class WebUITest(unittest.TestCase):
                                lambda block, level: compress(bytes([block[0] ^ 1]) + block[1:], level)):
             self.assertEqual(self.req("POST", "/api/convert", {"volume": volume})[0], 202)
             for _ in range(200):
-                state = json.loads(self.req("GET", "/api/convert/status")[2])
+                state = json.loads(self.req("GET", "/api/status")[2])["convert"]
                 if not state["running"]:
                     break
                 time.sleep(0.05)

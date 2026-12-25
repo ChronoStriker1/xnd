@@ -292,8 +292,8 @@ class TestDiscoveryTelemetryAndWebUI(unittest.TestCase):
                 with urllib.request.urlopen(conv_req) as r:
                     self.assertEqual(r.status, 202)
                 for _ in range(50):
-                    with urllib.request.urlopen(f"{base}/api/convert/status") as r:
-                        cs = json.loads(r.read())
+                    with urllib.request.urlopen(f"{base}/api/status") as r:
+                        cs = json.loads(r.read())["convert"]
                     if not cs["running"]:
                         break
                     time.sleep(0.05)

@@ -981,9 +981,6 @@ def make_handler(get_games, metadata, reload_library, activity, telemetry, log=N
                 snap["convert"] = converter.snapshot()
                 self._json(HTTPStatus.OK, snap)
                 return
-            if path == "/api/convert/status":
-                self._json(HTTPStatus.OK, converter.snapshot())
-                return
             if path == "/api/games":
                 by_title = get_cheats() if get_cheats else {}
                 games = [game_to_dict(g, metadata, by_title) for g in get_games()]
