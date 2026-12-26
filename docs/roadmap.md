@@ -50,7 +50,7 @@ Broaden the console, kernel, and game matrix after these checks pass. Direct SMB
 
 ## Later features
 
-- Recheck 007: Agent Under Fire from `.chd` on a display that shows its video mode. OutRun 2 was [played from `.chd` on the console](results/2026-12-25-chd-images.md); hardware results recorded before 2026-12-25 used `.zar` and `.iso` images.
+- Test more of the `.chd` library on the console. [15 games reached gameplay](results/2026-12-26-chd-gameplay.md); hardware results recorded before 2026-12-25 used `.zar` and `.iso` images.
 
 ## Decisions still open
 
