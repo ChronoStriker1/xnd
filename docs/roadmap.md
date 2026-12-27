@@ -42,7 +42,7 @@ Pass when the game consumes remote sectors during gameplay on a stock 64 MB cons
 
 ## 5. Exercise failures and lifecycle changes
 
-Check cable loss, server restart, short replies, image changes, concurrent reads, cancellation, secondary executables, game self-relaunch, in-game reset, and return to the dashboard.
+Check cable loss, server restart, short replies, image changes, concurrent reads, cancellation, secondary executables, game self-relaunch, in-game reset, and return to the dashboard. Secondary executables, in-game reset and return to the dashboard [worked on the console](results/2026-12-26-chd-gameplay.md#games-made-of-several-programs).
 
 Every outstanding read must complete with verified bytes or an explicit error. Release DMA buffers only after the hardware stops using them.
 
@@ -50,7 +50,7 @@ Broaden the console, kernel, and game matrix after these checks pass. Direct SMB
 
 ## Later features
 
-- Test more of the `.chd` library on the console. [21 games reached gameplay](results/2026-12-26-chd-gameplay.md); hardware results recorded before 2026-12-25 used `.zar` and `.iso` images.
+- Test more of the `.chd` library on the console. [29 games reached gameplay](results/2026-12-26-chd-gameplay.md); hardware results recorded before 2026-12-25 used `.zar` and `.iso` images.
 
 ## Decisions still open
 

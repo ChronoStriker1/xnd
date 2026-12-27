@@ -2,7 +2,7 @@
 
 ## Result
 
-PASS for all 21 games tried. Each one reached gameplay that responded to the controller. Two needed a fix in netdisk: TimeSplitters: Future Perfect (textures) and Soulcalibur II (froze on quit). The other 900 games in the library were not tested.
+PASS for all 29 games tried. Each one reached gameplay that responded to the controller. Two needed a fix in netdisk: TimeSplitters: Future Perfect (textures) and Soulcalibur II (froze on quit). The other 892 games in the library were not tested.
 
 ## Setup
 
@@ -41,8 +41,16 @@ Seconds run from opening the picker to recording the result. The server reported
 | TimeSplitters: Future Perfect, with the fix | 4.05 | Level 1: walked, turned and fired, ammo dropped 16 to 14 | 141 | 5,725 | 4 |
 | Midnight Club 3: DUB Edition Remix, with the memory fix | 4.84 | Arcade San Diego cruise: drove and hit traffic, past the legal screen where it used to hang | 140 | 1,676 | 1 |
 | OutRun 2 (Japan, English patch), with the memory fix | 1.10 | OutRun Arcade: 151 km/h, timer and score running | 91 | 1,613 | 1 |
+| The Elder Scrolls III: Morrowind GOTY, with both fixes | 1.02 | New game: prison ship, view follows the stick | 222 | 15,678 | 6 |
+| Doom 3 Limited Collector's Edition, with both fixes | 3.03 | Mars City: walked and turned; Classic Doom: walked and fired, ammo 50 to 49 | 353 | 22,093 | 4 |
+| Capcom Classics Collection Vol. 2, with both fixes | 2.59 | Captain Commando stage 1: walked and attacked | 140 | 1,426 | 1 |
+| Jade Empire, with both fixes | 6.59 | Existing save: walked and turned the camera | 109 | 8,200 | 2 |
+| Call of Duty 3, with both fixes | 4.25 | Saint-Lô training camp: walked and turned | 242 | 4,042 | 1 |
+| Capcom vs. SNK 2 EO, with both fixes | 0.41 | Single match, Ryu vs Ken: walked and attacked, timer running | 135 | 961 | 1 |
+| Silent Hill 4: The Room, with both fixes | 3.24 | New game: walked and turned in Room 302 | 121 | 1,088 | 2 |
+| Star Wars: KOTOR II, with both fixes | 4.11 | Ebon Hawk prologue: moved T3-M4 and turned the camera | 311 | 3,360 | 1 |
 
-Returning to the dashboard took about 13 seconds more. For the first 15 games the mean was 178 seconds with that included. At this pace the remaining 900 games would take about 45 hours.
+Returning to the dashboard took about 13 seconds more. For the first 15 games the mean was 178 seconds with that included. At this pace the 900 games then remaining would take about 45 hours.
 
 ## Interpretation
 
@@ -67,3 +75,19 @@ Returning to the dashboard took about 13 seconds more. For the first 15 games th
 - **Likely cause:** that callback removes the GPU's tile regions one at a time (`0x157ea4`) and restarts the command queue between them. If a frame is still queued, the GPU keeps drawing while its memory layout changes. At one mid-fight quit, 766 KB of commands were still queued. The exact register access that stalls was not identified.
 - **Fix:** `drain_gpu` in `xbox/netdisk/module.c` is registered as the first shutdown callback of a disc title. It waits up to 500 ms for the command queue to empty, then 50 ms more.
 - **Check:** with the wait, 4 of 4 mid-fight quits returned to the dashboard in about 13 seconds: one with the diagnostic build, one with the final build, and two from the installed picker. With the final build the queue emptied in about 25 ms. Halo 2 and OutRun 2 still started and quit normally from their opening screens.
+
+## Games made of several programs
+
+Some discs quick-reboot into a second XBE. netdisk has to survive that, and both fixes run during it. For each switch the server log showed the shutdown wait finishing with no GPU commands left, the disc device being recreated, and free memory being cleared.
+
+| Game | Switches seen |
+|---|---|
+| Morrowind | Starter program to the main game |
+| Doom 3 | Extras menu to Classic Doom |
+| Capcom Classics Collection Vol. 2 | Menu to Captain Commando, back to the menu, and into Captain Commando again |
+
+A scan of the first 280 images found about 55 with more than one XBE. The other 641 images were not scanned.
+
+## Picture dropouts
+
+The NanoKVM-USB lost the picture several times from 21:35, first during KOTOR II. It also stayed black at the dashboard, once for over a minute, and came back there without a restart. The console kept running each time: it read the disc in response to input, or answered FTP at the dashboard. The cause was not found. Cabling, the video adapter and the capture device were not checked.
