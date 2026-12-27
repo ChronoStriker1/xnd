@@ -1479,6 +1479,29 @@ static void apply_cheats(void)
     }
 }
 
+static uint32_t clear_free_memory(void)
+{
+    uint32_t *chunks = NULL;
+    uint32_t cleared = 0;
+    for (uint32_t size = 0x02000000u; size >= 0x1000u; size /= 2) {
+        uint32_t *chunk;
+        while ((chunk = MmAllocateContiguousMemoryEx(size, 0, 0xFFFFFFFFu, 0, PAGE_READWRITE)) != NULL) {
+            memset(chunk, 0, size);
+            *chunk = (uint32_t)chunks;
+            chunks = chunk;
+            cleared += size;
+        }
+    }
+    while (chunks) {
+        uint32_t *next = (uint32_t *)*chunks;
+        *chunks = 0;
+        MmFreeContiguousMemory(chunks);
+        chunks = next;
+    }
+    __asm__ volatile("wbinvd" ::: "memory");
+    return cleared;
+}
+
 void __cdecl netdisk_boot(void)
 {
     netdisk.stats.boots++;
@@ -1505,6 +1528,7 @@ void __cdecl netdisk_boot(void)
         trace("boot: not a disc launch, no device", (uint32_t)LaunchDataPage);
         return;
     }
+    uint32_t cleared = clear_free_memory();
     g_boot_tick = KeTickCount;
     g_last_cheat_tick = g_boot_tick;
     g_cheat_active = (netdisk.cheat_count > 0);
@@ -1515,6 +1539,7 @@ void __cdecl netdisk_boot(void)
     hook_title_compat(true);
     g_boot_reads = 0;
     trace("boot: device", (uint32_t)netdisk.stats.last_status);
+    trace("boot: cleared bytes", cleared);
     trace("boot: real_nic", (uint32_t)g_real_nic);
     trace("boot: vnic active", g_vnic_active ? 1u : 0u);
     trace("boot: vnic pde", g_vnic_saved_pde);
