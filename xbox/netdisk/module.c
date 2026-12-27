@@ -1502,6 +1502,37 @@ static uint32_t clear_free_memory(void)
     return cleared;
 }
 
+#define NV2A_REG(offset) (*(volatile uint32_t *)(0xFD000000u + (offset)))
+#define NV_PFIFO_CACHE1_STATUS 0x3214
+#define NV_PFIFO_CACHE1_EMPTY 0x10
+#define NV_PFIFO_CACHE1_DMA_PUT 0x3240
+#define NV_PFIFO_CACHE1_DMA_GET 0x3244
+
+static HAL_SHUTDOWN_REGISTRATION g_shutdown;
+
+static bool gpu_has_commands(void)
+{
+    return NV2A_REG(NV_PFIFO_CACHE1_DMA_GET) != NV2A_REG(NV_PFIFO_CACHE1_DMA_PUT) ||
+           !(NV2A_REG(NV_PFIFO_CACHE1_STATUS) & NV_PFIFO_CACHE1_EMPTY);
+}
+
+static VOID NTAPI drain_gpu(PHAL_SHUTDOWN_REGISTRATION registration)
+{
+    (void)registration;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    LARGE_INTEGER wait_1ms = {.QuadPart = -10000LL};
+    LARGE_INTEGER wait_50ms = {.QuadPart = -500000LL};
+    ULONG start = KeTickCount;
+    while (gpu_has_commands() && KeTickCount - start < 500) {
+        KeDelayExecutionThread(KernelMode, FALSE, &wait_1ms);
+    }
+    trace("quit: gpu drained, ms", KeTickCount - start);
+    trace("quit: gpu commands left", gpu_has_commands());
+    KeDelayExecutionThread(KernelMode, FALSE, &wait_50ms);
+}
+
 void __cdecl netdisk_boot(void)
 {
     netdisk.stats.boots++;
@@ -1522,6 +1553,7 @@ void __cdecl netdisk_boot(void)
     hook_title_compat(false);
     g_device = NULL;
     g_worker_running = false;
+    g_shutdown.NotificationRoutine = NULL;
     if (!netdisk.device_on_every_boot && !launching_disc()) {
         netdisk.cheat_count = 0;
         netdisk.stats.last_status = STATUS_SUCCESS;
@@ -1537,6 +1569,9 @@ void __cdecl netdisk_boot(void)
         netdisk.stats.last_status = start_worker();
     }
     hook_title_compat(true);
+    g_shutdown.NotificationRoutine = drain_gpu;
+    g_shutdown.Priority = 0x7FFFFFFF;
+    HalRegisterShutdownNotification(&g_shutdown, TRUE);
     g_boot_reads = 0;
     trace("boot: device", (uint32_t)netdisk.stats.last_status);
     trace("boot: cleared bytes", cleared);
@@ -1593,6 +1628,10 @@ static int32_t nd_uninstall(void)
     g_cheat_active = false;
     netdisk.cheat_count = 0;
     hook_title_compat(false);
+    if (g_shutdown.NotificationRoutine) {
+        HalRegisterShutdownNotification(&g_shutdown, FALSE);
+        g_shutdown.NotificationRoutine = NULL;
+    }
     release_nic();
     unmap_real_nic();
     if (g_device) {
