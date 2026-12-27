@@ -50,7 +50,7 @@ Broaden the console, kernel, and game matrix after these checks pass. Direct SMB
 
 ## Later features
 
-- Test more of the `.chd` library on the console. [19 games reached gameplay](results/2026-12-26-chd-gameplay.md); hardware results recorded before 2026-12-25 used `.zar` and `.iso` images.
+- Test more of the `.chd` library on the console. [21 games reached gameplay](results/2026-12-26-chd-gameplay.md); hardware results recorded before 2026-12-25 used `.zar` and `.iso` images.
 
 ## Decisions still open
 

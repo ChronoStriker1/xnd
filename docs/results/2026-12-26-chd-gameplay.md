@@ -2,7 +2,7 @@
 
 ## Result
 
-PASS for all 19 games tried. Each one reached gameplay that responded to the controller. TimeSplitters: Future Perfect needed a fix in netdisk first. The other 902 games in the library were not tested.
+PASS for all 21 games tried. Each one reached gameplay that responded to the controller. Two needed a fix in netdisk: TimeSplitters: Future Perfect (textures) and Soulcalibur II (froze on quit). The other 900 games in the library were not tested.
 
 ## Setup
 
@@ -39,15 +39,17 @@ Seconds run from opening the picker to recording the result. The server reported
 | Burnout 2: Point of Impact | 3.07 | Lesson One: drove at 90 mph, countdown running | 156 | 1,854 | 3 |
 | Halo 2 | 4.72 | The Armory: view follows the stick | 259 | 31,544 | 5 |
 | TimeSplitters: Future Perfect, with the fix | 4.05 | Level 1: walked, turned and fired, ammo dropped 16 to 14 | 141 | 5,725 | 4 |
+| Midnight Club 3: DUB Edition Remix, with the memory fix | 4.84 | Arcade San Diego cruise: drove and hit traffic, past the legal screen where it used to hang | 140 | 1,676 | 1 |
+| OutRun 2 (Japan, English patch), with the memory fix | 1.10 | OutRun Arcade: 151 km/h, timer and score running | 91 | 1,613 | 1 |
 
-Returning to the dashboard took about 13 seconds more. For the first 15 games the mean was 178 seconds with that included. At this pace the remaining 902 games would take about 45 hours.
+Returning to the dashboard took about 13 seconds more. For the first 15 games the mean was 178 seconds with that included. At this pace the remaining 900 games would take about 45 hours.
 
 ## Interpretation
 
 - **007: Agent Under Fire** lost its picture only on the JetKVM. The same image showed its intro, menus and first mission on the NanoKVM-USB. A switch to 480i would explain it, but the video mode was not measured.
 - **Marvel vs. Capcom 2 and Street Hoops** need or contain empty folders. Both played, so the rebuilt images kept what they need.
 - **Ninja Gaiden Black** took about 80 seconds for its first load, at roughly 1 MB/s. Reads that needed a new block were answered in about 3 ms, and unpacking a block took about 1 ms on the server. The pauses of about 47 ms came after a block had already arrived, so they were on the console. The game copying data to the hard drive would explain that, but it was not checked.
-- **One freeze:** quitting Soulcalibur II with the controller left a black screen, and the console needed a power cycle. All its reads had succeeded. The other 16 quits worked. The cause is not known, and quitting that game was not repeated.
+- **One freeze:** quitting Soulcalibur II during a fight locked up the console. It is fixed; see below.
 
 ## TimeSplitters: Future Perfect
 
@@ -55,5 +57,13 @@ Returning to the dashboard took about 13 seconds more. For the first 15 games th
 - **Cause:** the game allocates its 44.9 MiB pool without clearing it. It then reads a 2,048-entry texture table at the start of that pool (`0x18130` and `0x180E0` in `default.xbe`). A RAM dump taken during the fault showed that table filled with `0xFF2A2929`, which are pixels left by an earlier program. Those values have the "free" bit clear, so the game saw no free slots and textures did not get one.
 - **Fix:** `clear_free_memory` in `xbox/netdisk/module.c` zeroes all free memory while the console boots into a disc title. Memory that is already allocated is not touched.
 - **Check:** with no power cycle in between, the old build showed the fault and the fixed build showed complete menus. The fixed build also worked from the installed picker.
-- **Retests with the fix:** Burnout 2, Halo 2 and Metal Wolf Chaos reached gameplay again. The other 15 games were not repeated with it.
+- **Retests with the fix:** Burnout 2, Halo 2, Metal Wolf Chaos, Halo: Combat Evolved, Marvel vs. Capcom 2 and Soulcalibur II reached gameplay again. The other 12 games were not repeated with it.
 - **Debugging note:** the console hung right after a diagnostic build read PGRAPH registers at `0xFD400000` while the game was running. It needed a power cycle.
+
+## Soulcalibur II: freeze on quit
+
+- **Symptom:** the in-game reset during a fight left a black screen and needed a power cycle, 4 times out of 4. Quitting from the menu worked.
+- **Where it stops:** a diagnostic build logged each shutdown callback. The USB and two sound callbacks returned. The game's Direct3D callback (`0x156f30` in `default.xbe`) never did, and a higher-priority thread and a timer DPC went silent too, so the whole CPU had stalled.
+- **Likely cause:** that callback removes the GPU's tile regions one at a time (`0x157ea4`) and restarts the command queue between them. If a frame is still queued, the GPU keeps drawing while its memory layout changes. At one mid-fight quit, 766 KB of commands were still queued. The exact register access that stalls was not identified.
+- **Fix:** `drain_gpu` in `xbox/netdisk/module.c` is registered as the first shutdown callback of a disc title. It waits up to 500 ms for the command queue to empty, then 50 ms more.
+- **Check:** with the wait, 4 of 4 mid-fight quits returned to the dashboard in about 13 seconds: one with the diagnostic build, one with the final build, and two from the installed picker. With the final build the queue emptied in about 25 ms. Halo 2 and OutRun 2 still started and quit normally from their opening screens.
