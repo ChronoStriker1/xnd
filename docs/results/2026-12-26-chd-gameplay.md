@@ -88,6 +88,6 @@ Some discs quick-reboot into a second XBE. netdisk has to survive that, and both
 
 A scan of the first 280 images found about 55 with more than one XBE. The other 641 images were not scanned.
 
-## Picture dropouts
+## Black captures
 
-The NanoKVM-USB lost the picture several times from 21:35, first during KOTOR II. It also stayed black at the dashboard, once for over a minute, and came back there without a restart. The console kept running each time: it read the disc in response to input, or answered FTP at the dashboard. The cause was not found. Cabling, the video adapter and the capture device were not checked.
+From 21:35 many captures of the NanoKVM-USB window were black. The video link was fine: the picture stayed up for the person watching the window. The Rift window manager on the MacBook had slid the window past the edge of the screen, where captures of it came out black. With the window at X=1511 on a 1512-point-wide screen, 3 of 3 captures were black. With it fully or partly on screen, 24 of 24 showed the picture. Window positions were not recorded for the earlier black captures.
